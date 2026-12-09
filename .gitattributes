@@ -1,0 +1,2 @@
+# Normalise line endings for text files; binaries are left alone.
+* text=auto
