@@ -5,10 +5,11 @@ import pytest
 
 from tools.matrix_spec import (
     MISALIGNED_FILL, MISALIGNED_PERSPECTIVE, MISALIGNED_ROTATION_DEG, NORMAL_FILL, NORMAL_PERSPECTIVE,
-    NORMAL_ROTATION_DEG, CLASSES, Bracket, Camera, Matrix, int_cell, is_misaligned, random_matrix, random_scene,
+    NORMAL_ROTATION_DEG, CLASSES, Bracket, Camera, Matrix, float_cell, int_cell, is_misaligned, random_matrix,
+    random_scene,
 )
 
-MEMBER_CLASSES = {"int_member", "frac_member", "other_member"}
+MEMBER_CLASSES = {"int_member", "frac_member", "float_member", "other_member"}
 
 
 def grid(bracket, rows, cols, **rules):
@@ -40,6 +41,7 @@ def test_the_line_between_a_normal_and_a_misaligned_shot(camera, misaligned):
 def test_every_class_has_its_own_id():
     assert len(set(CLASSES)) == len(CLASSES)
     assert CLASSES[:5] == [f"matrix_{bracket.value}" for bracket in Bracket]
+    assert CLASSES[8:] == ["int_member", "frac_member", "float_member", "other_member"]
 
 
 def test_all_rows_must_have_the_same_length():
@@ -83,7 +85,7 @@ def test_random_matrices_are_well_formed():
         assert matrix.vseps == sorted(matrix.vseps) and len(set(matrix.vseps)) == len(matrix.vseps)
         for _, _, cell in matrix.cells():
             assert cell.class_name in MEMBER_CLASSES
-            assert cell.kind in {"int", "frac", "other"}
+            assert cell.kind in {"int", "frac", "float", "other"}
             assert (cell.kind == "other") == (cell.class_name == "other_member")
 
 
@@ -99,6 +101,47 @@ def test_about_a_fifth_of_the_matrices_hold_another_kind_of_member():
         for seed in range(1000)
     )
     assert 0.15 * 1000 < with_other < 0.25 * 1000
+
+
+def test_a_decimal_member_keeps_its_zeros_and_its_point():
+    assert float_cell(12, "50").latex == "12.50" and float_cell(12, "50").text == "12.50"
+    assert float_cell(-3, "05", comma=True).latex == "-3{,}05"
+    assert float_cell(-3, "05", comma=True).text == "-3,05"
+    assert float_cell(0, "5").class_name == "float_member"
+
+
+@pytest.mark.parametrize("whole, decimals", [(1234, "5"), (123, "456"), (12, "3456"), (12, ""), (12, "x5"), (12, "1,5")])
+def test_a_decimal_member_stays_inside_the_agreed_limits(whole, decimals):
+    """At most three digits before the point and after it, and at most five in all."""
+    with pytest.raises(ValueError):
+        float_cell(whole, decimals)
+
+
+def test_random_decimal_members_obey_the_agreed_limits():
+    """One to three digits after the point, at most three before it and at most five
+    in all; most have one or two after the point; a matrix writes them one way."""
+    after_point, points = Counter(), Counter()
+    matrices_with_floats = 0
+    for seed in range(2000):
+        matrix = random_matrix(random.Random(seed))
+        notations = set()
+        for _, _, cell in matrix.cells():
+            if cell.kind != "float":
+                continue
+            whole, decimals = cell.text.lstrip("-").replace(",", ".").split(".")
+            assert whole.isdecimal() and decimals.isdecimal(), cell.text
+            assert 1 <= len(whole) <= 3 and 1 <= len(decimals) <= 3, cell.text
+            assert len(whole) + len(decimals) <= 5, cell.text
+            assert whole == "0" or not whole.startswith("0"), cell.text
+            after_point[len(decimals)] += 1
+            notation = "," if "," in cell.text else "."
+            notations.add(notation)
+            points[notation] += 1
+        assert len(notations) <= 1, "a document writes its decimal points one way"
+        matrices_with_floats += bool(notations)
+    assert after_point[1] + after_point[2] > 2.5 * after_point[3], "one or two digits after the point in most"
+    assert 0.35 < points[","] / sum(points.values()) < 0.65, "about as many with a comma as with a dot"
+    assert 0.12 * 2000 < matrices_with_floats < 0.19 * 2000, "about one matrix in seven holds a decimal number"
 
 
 def test_normal_scenes_stay_inside_the_normal_range():

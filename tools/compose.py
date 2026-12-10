@@ -27,8 +27,9 @@ FONT_DIR = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
 # Font size in an image that has no object to set the scale, as a share of the side.
 LONE_TEXT_EM = 0.04
 # The scene is laid out on a sheet this many times the side of the photo, and
-# the camera looks at the middle of it. A tilted shot then never reaches the
-# edge of what was drawn; a square turned by 45 degrees needs 1.42 times its side.
+# the camera looks at the middle of it, magnified (see sheet_magnification). A
+# tilted shot then never reaches the edge of what was drawn; a square turned by
+# 45 degrees needs 1.42 times its side.
 WORLD_SCALE = 1.6
 
 PAPERS = {  # RGB in 0-1
@@ -214,10 +215,22 @@ def _resize(ink: np.ndarray, scale: float) -> np.ndarray:
 # The camera.
 # ---------------------------------------------------------------------------
 
+def sheet_magnification(world: int, size: int) -> float:
+    """How much the camera magnifies the sheet.
+
+    The scene is laid out on a sheet of `world` by `world` pixels, and the camera
+    shows the middle of it, `(world - size)` pixels across, over the whole photo.
+    So a length meant for the photo, such as a margin or the box of a rule, is
+    divided by this before it is used on the sheet.
+    """
+    return size / (world - size)
+
+
 def homography(world: int, size: int, rotation_deg: float, perspective: float,
                rng: np.random.Generator) -> np.ndarray:
-    """The camera's view of the sheet: its middle `size` by `size` part, tilted
-    by a rotation about the centre plus a pull at one corner."""
+    """The camera's view of the sheet: its middle part, tilted by a rotation
+    about the centre plus a pull at one corner. See `sheet_magnification` for
+    how much of the sheet the photo shows."""
     half = size / 2
     source = np.array([[half, half], [world - half, half], [world - half, world - half], [half, world - half]],
                       np.float32)
@@ -364,6 +377,7 @@ def compose(scene: Scene, main: Plate | None, distractors: list[tuple[Plate, str
     """
     size = IMAGE_SIZE
     world = int(round(size * WORLD_SCALE))
+    magnification = sheet_magnification(world, size)
     frame = (size / 2, size / 2, world - size / 2, world - size / 2)
     camera = scene.camera
     warp = homography(world, size, camera.rotation, camera.perspective, rng)
@@ -386,15 +400,28 @@ def compose(scene: Scene, main: Plate | None, distractors: list[tuple[Plate, str
             trial = (centre[0] - width / 2, centre[1] - height / 2, centre[0] + width / 2, centre[1] + height / 2)
             warped = map_box(warp, _scale_box(main.box, scale, *origin_of(trial, main.box, scale)))
             scale *= camera.fill * size / max(warped[2] - warped[0], warped[3] - warped[1], 1.0)
+        if camera.cut_off and camera.overhang is not None:
+            # Over the side edge that the sign of the offset names, with the asked
+            # share of the matrix outside the photo. Distances on the sheet are
+            # shorter than in the photo: see sheet_magnification.
+            width = warped[2] - warped[0]
+            reach = size / 2 - width / 2 + camera.overhang * width
+            centre = (world / 2 + math.copysign(reach, camera.offset[0]) / magnification, centre[1])
+        origin = origin_of((centre[0], centre[1], centre[0], centre[1]), main.box, scale)
+        main_box = _scale_box(main.box, scale, *origin)
         if not camera.cut_off:
             # Keep it clear of the frame's edges by shrinking it, if tilt or offset demand so.
             margin = EDGE_MARGIN * size
-            room_x = 2 * (size / 2 - margin - abs(camera.offset[0]) * size)
-            room_y = 2 * (size / 2 - margin - abs(camera.offset[1]) * size)
-            scale *= min(1.0, room_x / max(warped[2] - warped[0], 1.0),
-                         room_y / max(warped[3] - warped[1], 1.0))
-        origin = origin_of((centre[0], centre[1], centre[0], centre[1]), main.box, scale)
-        main_box = _scale_box(main.box, scale, *origin)
+            for _ in range(4):
+                warped = map_box(warp, main_box)
+                free_x = min(warped[0], size - warped[2]) - margin
+                free_y = min(warped[1], size - warped[3]) - margin
+                if free_x >= 0 and free_y >= 0:
+                    break
+                scale *= min(1.0 + 2 * free_x / max(warped[2] - warped[0], 1.0),
+                             1.0 + 2 * free_y / max(warped[3] - warped[1], 1.0))
+                origin = origin_of((centre[0], centre[1], centre[0], centre[1]), main.box, scale)
+                main_box = _scale_box(main.box, scale, *origin)
         em_px = main.em_px * scale
 
     placed = [(plate, *_distractor_origin(plate, scale, main_box, where, em_px, frame, rng))
@@ -414,7 +441,7 @@ def compose(scene: Scene, main: Plate | None, distractors: list[tuple[Plate, str
     def final(box: Box) -> Box:
         return clip_box(map_box(warp, box), size)
 
-    example = Example(image, em_px=em_px)
+    example = Example(image, em_px=em_px * magnification)
     for plate, x, y in placed:
         example.ignored.append(final(_scale_box(plate.box, scale, x, y)))
 
@@ -429,8 +456,9 @@ def compose(scene: Scene, main: Plate | None, distractors: list[tuple[Plate, str
             box = final(_scale_box(box, scale, *origin))
             example.instances.append(Instance(CLASS_ID[matrix.rows[r][c].class_name], box, (r, c)))
         # A rule is padded where it lies on the sheet, so that its box still
-        # holds all of it after the camera has tilted it.
-        thickness = LINE_BOX_PX_AT_416 * size / 416.0
+        # holds all of it after the camera has tilted it. The padding is a size
+        # in the photo, so the sheet gets less of it.
+        thickness = LINE_BOX_PX_AT_416 * size / 416.0 / magnification
         for vertical, boxes in ((True, main.vrules), (False, main.hrules)):
             for box in boxes:
                 padded = _pad_line(_scale_box(box, scale, *origin), thickness, vertical)

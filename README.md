@@ -50,7 +50,7 @@ The surrounding page text uses the fonts that come with Windows.
 
     python -m tools.make_dataset corpus --out data/generated/corpus_v0
 
-The corpus is 97 fixed scenes that together cover every class and every variation
+The corpus is 100 fixed scenes that together cover every class and every variation
 below. Each scene is seeded from its name, so the output is repeatable. The folder
 must be new or empty.
 
@@ -66,6 +66,37 @@ must be new or empty.
 `pytest` runs the unit tests. The ones that typeset are skipped when LaTeX is not
 installed.
 
+### Training set
+
+    python -m tools.make_dataset random --count 6000 --out data/generated/train_v0
+
+Scenes drawn at random with the variations above. Each is seeded from its number,
+so the set is repeatable and any scene can be built again on its own:
+`matrix_000123`, `misaligned_000123`, `negative_000123`. About 73% of the scenes
+show a well-framed matrix, 12% a misaligned one and 15% something that must not
+be detected.
+
+| Folder | Content |
+|---|---|
+| `images/train`, `images/val` | the photographs; every tenth number goes to `val` |
+| `labels/train`, `labels/val` | their YOLO labels |
+| `overlays/train`, `overlays/val` | the image with its boxes drawn |
+| `json/` | the whole scene, as in the corpus |
+| `sheets/` | ten sample sheets of twelve scenes each, spread over the set |
+| `classes.txt`, `dataset.yaml` | the class names, and the description Ultralytics trainers read |
+| `index.json`, `summary.txt` | every scene with its number, part and classes; counts per class and group |
+
+A scene is written only when it passes the checks: every box inside the image,
+members matching the matrix's cells, a normal matrix at least 2% clear of the
+frame's edge, a cut-off matrix reaching that edge, separators boxed as long,
+padded lines. One that fails is replaced by the next number, so numbers can be
+missing; `summary.txt` lists them and why.
+
+A run that stops early is finished with `--resume`. `--seed` sets the first
+number, `--val-every` the part of the scenes that goes to `val` (`0` for a single
+part, and no `dataset.yaml`), `--no-overlays` leaves out the overlays and the
+sample sheets.
+
 ### Classes
 
 | Id | Class | Box around |
@@ -80,7 +111,8 @@ installed.
 | 7 | `hsep` | a horizontal separator rule |
 | 8 | `int_member` | a cell holding an integer |
 | 9 | `frac_member` | a cell holding a stacked fraction, rule included |
-| 10 | `other_member` | a cell holding anything else, or something unreadable |
+| 10 | `float_member` | a cell holding a decimal number, point or comma included |
+| 11 | `other_member` | a cell holding anything else, or something unreadable |
 
 A matrix without delimiters has at least two rows and two columns. A row matrix is
 delimited and its numbers are separated by spaces. A single-row list with commas is
@@ -94,18 +126,23 @@ they can overlap the boxes of the neighbouring cells.
 
 - **Brackets**: the five types, equally likely.
 - **Shape**: 1 to 6 rows and columns, row and column matrices, dense 6×6.
-- **Content**: integers, stacked fractions, and `other_member` cells: symbols with
-  subscripts, Greek letters, letter styles, expressions, functions, decimals and
-  other number forms.
+- **Content**: integers, stacked fractions, decimal numbers, and `other_member` cells:
+  symbols with subscripts, Greek letters, letter styles, expressions, functions,
+  slash fractions and other number forms.
 - **Unclear cells**, which are also `other_member`: glyphs printed on top of each
   other, a scribble, a blur that no camera could produce, a struck-through entry.
 - **Fractions** in two looks: full size, and the small style LaTeX gives inside a
   matrix by default. Rows of full-size fractions come set tight, as LaTeX sets
   them, or with room added.
+- **Decimal numbers** (`float_member`): with a dot or with a comma, one notation
+  per matrix. One to three digits after the point, mostly one or two; at most
+  three before it and at most five in all (`123.45`, `12,345`, `1,234`); a minus
+  sign as for integers.
 - **Separators**: vertical, horizontal, both, with and without extra space around
   the rule.
 - **Framing**: turn of up to 3°, slight perspective, and the misaligned cases:
-  fill of 18 to 45% of the frame, 6 to 40°, strong perspective, or cut by the edge.
+  fill of 18 to 45% of the frame, 6 to 40°, strong perspective, or cut by the
+  edge (3 to 45% of its width outside the frame).
   In random runs a crooked matrix is mostly a little too crooked: 30% of these
   tilt by 6 to 9° and 43% by 6 to 12°. Between the two ranges nothing is
   generated (3 to 6°, 45 to 55% fill, 4 to 8% perspective), so the detector is
@@ -133,5 +170,9 @@ they can overlap the boxes of the neighbouring cells.
 | `tools/check_tex.py` | which fonts work on this machine |
 | `tools/make_dataset.py` | the command that writes a dataset, and the checks every scene must pass |
 
-Generated datasets, training output and model files are not committed. See `.gitignore`.
-The coverage corpus is in `data/generated/corpus_v0`.
+Generated datasets, training output and model files are not committed, with one
+exception: the ten contact sheets of the coverage corpus, in
+`data/generated/corpus_v0/sheets/`, which show every class and variation without
+building anything. See `.gitignore`. The coverage corpus itself is in
+`data/generated/corpus_v0` and the first training set, 6,000 scenes, in
+`data/generated/train_v0` (2 GB with its overlays); both are built locally.

@@ -1,8 +1,8 @@
 """Content for `other_member` cells, and the effects that make a cell unclear.
 
-An `other_member` is a cell that is neither an integer nor a stacked fraction,
-or one that cannot be read at all. The app still sends such a cell to OCR, so
-its box has to be as tight as that of any other member.
+An `other_member` is a cell that is neither an integer, a decimal number nor a
+stacked fraction, or one that cannot be read at all. The app still sends such a
+cell to OCR, so its box has to be as tight as that of any other member.
 
 The unclear effects work on the ink layer of a rendered plate: a float image
 in which 0 is paper and 1 is solid ink.
@@ -20,6 +20,8 @@ import numpy as np
 from .matrix_spec import CAMERA_DEFOCUS_PX, Cell, Distractor
 
 Box = tuple[int, int, int, int]  # x0, y0, x1, y1; x1 and y1 are exclusive
+# Ink darker than this counts as ink when a box is drawn around it.
+INK_THRESHOLD = 0.1
 
 
 class OtherKind(str, Enum):
@@ -69,7 +71,7 @@ def unclear_blur_is_strong_enough(sigma_px: float) -> bool:
     return sigma_px >= UNCLEAR_BLUR_FACTOR * camera_blur_max()
 
 
-def ink_bbox(ink: np.ndarray, window: Box, threshold: float = 0.1) -> Box | None:
+def ink_bbox(ink: np.ndarray, window: Box, threshold: float = INK_THRESHOLD) -> Box | None:
     """Tight box of the ink inside a window, or None if the window is empty."""
     x0, y0, x1, y1 = window
     x0, y0 = max(x0, 0), max(y0, 0)
@@ -155,13 +157,12 @@ def _expression(rng: random.Random) -> str:
 
 
 def _number_form(rng: random.Random) -> str:
+    """A number that is neither an integer nor a decimal number. A comma would
+    read as a decimal point, so the thousands figure is set with a thin space."""
     return rng.choice((
-        f"{rng.randint(1, 9)}.{rng.randint(10, 99)}",
-        f"0.{rng.randint(1, 9)}",
-        f"-{rng.randint(1, 9)}.{rng.randint(1, 9)}",
         f"{rng.randint(1, 9)}/{rng.randint(2, 9)}",
         f"-{rng.randint(1, 9)}/{rng.randint(2, 9)}",
-        f"{rng.randint(1, 9)}{{,}}{rng.randint(0, 999):03d}",
+        rf"{rng.randint(1, 9)}\,{rng.randint(0, 999):03d}",
         str(rng.randint(1000, 99999)),
         f"\\pm {rng.randint(1, 9)}",
     ))
@@ -176,8 +177,8 @@ def random_unclear_style(rng: random.Random) -> UnclearStyle:
 
 
 def random_other(rng: random.Random, numeric: Callable[[random.Random], Cell]) -> Cell:
-    """A random `other_member`. `numeric` draws a plain integer or fraction; the
-    unclear kinds start from such an ordinary cell."""
+    """A random `other_member`. `numeric` draws a plain integer, decimal number
+    or fraction; the unclear kinds start from such an ordinary cell."""
     kind = random_other_kind(rng)
     if kind is OtherKind.UNCLEAR:
         base = numeric(rng)

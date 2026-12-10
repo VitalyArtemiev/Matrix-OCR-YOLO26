@@ -23,6 +23,7 @@ CLASSES = [
     "hsep",
     "int_member",
     "frac_member",
+    "float_member",
     "other_member",
 ]
 CLASS_ID = {name: i for i, name in enumerate(CLASSES)}
@@ -48,6 +49,8 @@ MISALIGNED_PERSPECTIVE = (0.08, 0.18)
 MISALIGNED_TILT_POWER = 2.0
 # A normal matrix stays this far from the frame edge.
 EDGE_MARGIN = 0.02
+# A matrix that is cut off lies over the frame edge by this share of its width.
+CUT_OFF_OVERHANG = (0.03, 0.45)
 
 # Camera blur, in pixels at IMAGE_SIZE. Defocus is the rare, strong case.
 # other_content.py measures "unclear" blur against the defocus maximum.
@@ -83,7 +86,7 @@ class Cell:
 
     latex: str
     text: str
-    kind: str  # "int", "frac" or "other"
+    kind: str  # "int", "frac", "float" or "other"
     other: other_content.OtherKind | None = None
     unclear: other_content.UnclearStyle | None = None
 
@@ -106,6 +109,29 @@ def frac_cell(num: int, den: int, display: bool = True) -> Cell:
     sign = "-" if num < 0 else ""
     command = "dfrac" if display else "frac"
     return Cell(f"{sign}\\{command}{{{abs(num)}}}{{{den}}}", f"{num}/{den}", "frac")
+
+
+# A decimal number has at most this many digits before its point and after it,
+# and at most this many in all.
+FLOAT_WHOLE_DIGITS = 3
+FLOAT_DECIMAL_DIGITS = 3
+FLOAT_MAX_DIGITS = 5
+
+
+def float_cell(whole: int, decimals: str, comma: bool = False) -> Cell:
+    """A decimal number: float_cell(12, "5") is 12.5, and with comma=True it is 12,5.
+
+    `decimals` is printed as given, so trailing zeros are kept.
+    """
+    digits = str(abs(whole))
+    if not decimals.isascii() or not decimals.isdigit() or not 1 <= len(decimals) <= FLOAT_DECIMAL_DIGITS:
+        raise ValueError(f"'{decimals}' is not one to three digits after the point")
+    if len(digits) > FLOAT_WHOLE_DIGITS or len(digits) + len(decimals) > FLOAT_MAX_DIGITS:
+        raise ValueError(f"{whole}.{decimals} has more digits than a decimal member may have")
+    sign = "-" if whole < 0 else ""
+    # Braces keep TeX from setting a comma as punctuation, with a space after it.
+    point, shown = ("{,}", ",") if comma else (".", ".")
+    return Cell(f"{sign}{digits}{point}{decimals}", f"{sign}{digits}{shown}{decimals}", "float")
 
 
 @dataclass
@@ -170,6 +196,7 @@ class Camera:
     perspective: float = 0.0  # pull at one corner, as a share of the side
     offset: tuple[float, float] = (0.0, 0.0)  # matrix centre, as a share of the side
     cut_off: bool = False  # let the matrix run past the frame edge
+    overhang: float | None = None  # when cut off: the share of the matrix outside the frame, if compose() places it
     blur: float = 0.0  # Gaussian blur, pixels
     motion: int = 0  # motion-blur kernel length, pixels; 0 for none
     noise: float = 0.0  # Gaussian noise, on a 0-255 scale
@@ -221,8 +248,15 @@ TEXT_FONTS = ("times.ttf", "arial.ttf", "georgia.ttf", "calibri.ttf", "cambria.t
               "constan.ttf", "pala.ttf", "tahoma.ttf")
 
 
+# Digits in a random integer, and in the whole part of a random decimal number:
+# small numbers are the common ones.
+INT_DIGIT_WEIGHTS = (50, 35, 15)
+# Digits after the point of a random decimal number. Most have one or two.
+DECIMAL_DIGIT_WEIGHTS = ((1, 45), (2, 35), (3, 20))
+
+
 def random_int(rng: random.Random) -> Cell:
-    digits = rng.choices((1, 2, 3), weights=(50, 35, 15))[0]
+    digits = rng.choices((1, 2, 3), weights=INT_DIGIT_WEIGHTS)[0]
     value = rng.randint(0, 10**digits - 1)
     if rng.random() < 0.25:
         value = -value
@@ -237,8 +271,26 @@ def random_frac(rng: random.Random, display: bool = True) -> Cell:
     return frac_cell(num, den, display)
 
 
-def random_numeric_cell(rng: random.Random, fraction_share: float, display: bool = True) -> Cell:
-    if rng.random() < fraction_share:
+def random_float(rng: random.Random, comma: bool = False) -> Cell:
+    """A decimal number inside the agreed limits: one to three digits after the
+    point, at most three before it and at most five in all."""
+    decimals = rng.choices(*zip(*DECIMAL_DIGIT_WEIGHTS))[0]
+    # Three digits after the point leave room for only two before it.
+    room = min(FLOAT_WHOLE_DIGITS, FLOAT_MAX_DIGITS - decimals)
+    digits = rng.choices((1, 2, 3)[:room], weights=INT_DIGIT_WEIGHTS[:room])[0]
+    whole = rng.randint(0, 10**digits - 1)
+    if rng.random() < 0.25:
+        whole = -whole
+    return float_cell(whole, f"{rng.randint(0, 10**decimals - 1):0{decimals}d}", comma)
+
+
+def random_numeric_cell(rng: random.Random, fraction_share: float, display: bool = True,
+                        float_share: float = 0.0, comma: bool = False) -> Cell:
+    """An integer, a fraction or a decimal number, in the proportions asked for."""
+    draw = rng.random()
+    if draw < float_share:
+        return random_float(rng, comma)
+    if draw < float_share + (1.0 - float_share) * fraction_share:
         return random_frac(rng, display)
     return random_int(rng)
 
@@ -259,11 +311,15 @@ def random_matrix(rng: random.Random) -> Matrix:
     with_other = rng.random() < 0.20
     other_share = rng.uniform(0.15, 1.0) if with_other else 0.0
     fraction_share = rng.choices((0.0, 0.4, 1.0), weights=(60, 30, 10))[0]
-    # A document sets the look of its fractions once, not per entry.
+    # Decimal numbers are a minority: one matrix in seven has them.
+    float_share = rng.choices((0.0, 0.4, 1.0), weights=(85, 10, 5))[0]
+    # A document sets the look of its fractions once, not per entry, and writes
+    # its decimal points one way: with a dot or with a comma.
     display = rng.random() < 0.5
+    comma = rng.random() < 0.5
 
     def ordinary(rng: random.Random) -> Cell:
-        return random_numeric_cell(rng, fraction_share, display)
+        return random_numeric_cell(rng, fraction_share, display, float_share, comma)
 
     # The unclear kinds start from an ordinary entry of the same matrix.
     rows = [[other_content.random_other(rng, ordinary) if rng.random() < other_share else ordinary(rng)
@@ -308,7 +364,11 @@ def _misaligned_camera(rng: random.Random) -> Camera:
         camera.perspective = rng.uniform(*MISALIGNED_PERSPECTIVE)
     else:
         camera.cut_off = True
-        camera.offset = (rng.choice((-1, 1)) * rng.uniform(0.30, 0.46), rng.uniform(-0.1, 0.1))
+        # Over a side edge, with this share of the matrix outside the photo. The
+        # sign of the offset names the edge; compose() does the placing, as only
+        # it knows how wide the matrix comes out.
+        camera.overhang = rng.uniform(*CUT_OFF_OVERHANG)
+        camera.offset = (rng.choice((-1, 1)) * 0.3, rng.uniform(-0.1, 0.1))
     return camera
 
 

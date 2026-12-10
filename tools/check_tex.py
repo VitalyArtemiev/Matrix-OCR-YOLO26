@@ -3,8 +3,9 @@
     python -m tools.check_tex
 
 Every font is asked to typeset a matrix that uses each feature the generator
-relies on: fractions, every kind of `other_member`, both separators. Fonts that
-fail are reported and dropped; the dataset is built with the rest.
+relies on: fractions, decimal numbers with a dot and with a comma, every kind of
+`other_member`, both separators. Fonts that fail are reported and dropped; the
+dataset is built with the rest.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from .matrix_spec import Bracket, Matrix, frac_cell, int_cell
+from .matrix_spec import Bracket, Matrix, float_cell, frac_cell, int_cell
 from .other_content import OtherKind, UnclearStyle, other, unclear
 from .render_tex import GeometryError, LatexError, find_tex_bin, render_matrix, render_snippet
 from .tex_fonts import FONTS, all_packages
@@ -23,15 +24,23 @@ PROBE_SNIPPETS = (r"\left(1, 2, 3\right)", r"\left[x_1, x_2, x_3\right]", r"\{a,
 
 
 def probe_matrix() -> Matrix:
-    """A matrix that uses every feature the generator relies on."""
-    o, u, e = other, unclear, OtherKind.EXPRESSION
+    """A matrix that uses every feature the generator relies on.
+
+    test_other_content.py checks that nothing the generator can write into a
+    cell is missing here.
+    """
+    o, u, e, n = other, unclear, OtherKind.EXPRESSION, OtherKind.NUMBER_FORM
     return Matrix(
         Bracket.BRACKET,
         [
             [frac_cell(-12, 7), o(r"\mathcal{A}"), o("x_1"), u("34", UnclearStyle.STACKED)],
-            [int_cell(-305), o(r"\mathbb{R}"), o(r"\sin x", e), int_cell(0)],
-            [o(r"\sqrt{2}", e), o(r"1{,}000", OtherKind.NUMBER_FORM), frac_cell(3, 4),
-             u("-9", UnclearStyle.SCRIBBLE)],
+            [int_cell(-305), o(r"\mathbb{R}"), o(r"\sin x", e), o("e^{t}", e)],
+            [o(r"\sqrt{2}", e), o(r"1\,000", n), frac_cell(3, 4), u("-9", UnclearStyle.SCRIBBLE)],
+            # Every letter style and the Greek letters, since a font can lack one of them.
+            [o(r"\mathfrak{m}"), o(r"\mathsf{M}"), o(r"\mathtt{T}"),
+             o(r"\alpha\beta\gamma\delta\varepsilon\theta\lambda\mu\pi\sigma\omega")],
+            [o(r"\cos x", e), o(r"\tan x", e), o(r"\ln x", e), o(r"\log x", e)],
+            [float_cell(123, "45"), float_cell(12, "345", comma=True), o("7/8", n), o(r"\pm 5", n)],
         ],
         vseps=[1], hseps=[1], hsep_gap=0.2,
     )

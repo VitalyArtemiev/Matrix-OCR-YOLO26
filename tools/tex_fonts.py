@@ -26,14 +26,16 @@ class Font:
 
 
 _T1 = ("\\usepackage[T1]{fontenc}",)
+# The typewriter face of newtx and newpx is typeset with the metrics of txfonts.
+_TYPERITER_METRICS = "txfonts"
 
 FONTS: tuple[Font, ...] = (
     Font("computer_modern", (), ()),
     Font("latin_modern", _T1, ("\\usepackage{lmodern}",), ("lm", "lm-math")),
-    Font("times", _T1, ("\\usepackage{newtxtext,newtxmath}",), ("newtx",)),
+    Font("times", _T1, ("\\usepackage{newtxtext,newtxmath}",), ("newtx", _TYPERITER_METRICS)),
     Font("stix_two", _T1, ("\\usepackage{stix2}",), ("stix2-type1", "stix2-otf")),
     Font("kpfonts", _T1, ("\\usepackage{kpfonts}",), ("kpfonts",)),
-    Font("palatino", _T1, ("\\usepackage{newpxtext,newpxmath}",), ("newpx", "tex-gyre")),
+    Font("palatino", _T1, ("\\usepackage{newpxtext,newpxmath}",), ("newpx", "tex-gyre", _TYPERITER_METRICS)),
     Font("libertine", _T1, ("\\usepackage{libertine}", "\\usepackage{libertinust1math}"),
          ("libertine", "libertinust1math", "stix")),
     # Experimental: a handwriting-style system font. Dropped if it does not compile.

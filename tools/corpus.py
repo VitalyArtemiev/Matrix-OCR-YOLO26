@@ -17,7 +17,7 @@ import numpy as np
 from . import other_content as oc
 from .matrix_spec import (
     MISALIGNED_PERSPECTIVE, MISALIGNED_ROTATION_DEG, NORMAL_PERSPECTIVE, NORMAL_ROTATION_DEG, PAPER_WEIGHTS,
-    RULING_WEIGHTS, TEXT_FONTS, Bracket, Camera, Cell, Matrix, Scene, frac_cell, int_cell, is_misaligned,
+    RULING_WEIGHTS, TEXT_FONTS, Bracket, Camera, Cell, Matrix, Scene, float_cell, frac_cell, int_cell, is_misaligned,
 )
 
 BRACKETS = (Bracket.PAREN, Bracket.BRACKET, Bracket.PLAIN, Bracket.BARS, Bracket.DOUBLE_BARS)
@@ -166,8 +166,8 @@ def corpus(available_fonts: Sequence[str]) -> list[Scene]:
                                              [o("x+y", expression), o("-3a", expression)]]),
         ("other-function", Bracket.BRACKET, [[o(r"\sin x", expression), o(r"\cos\theta", expression)],
                                              [o(r"\tan x", expression), o(r"\ln x", expression)]]),
-        ("other-number-form", Bracket.PAREN, [[o("3.14", number), o("7/8", number), o("1{,}000", number)],
-                                              [o("12345", number), o(r"\pm 5", number), o("-0.5", number)]]),
+        ("other-number-form", Bracket.PAREN, [[o("7/8", number), o(r"1\,000", number), o("12345", number)],
+                                              [o("-5/7", number), o(r"\pm 5", number), o("2468", number)]]),
         ("other-mixed", Bracket.BRACKET, [[int_cell(1), o("a"), frac_cell(2, 3)],
                                           [o("x+1", expression), int_cell(5), o("b_2")],
                                           [int_cell(7), int_cell(-4), o("y")]]),
@@ -247,10 +247,29 @@ def corpus(available_fonts: Sequence[str]) -> list[Scene]:
     for index, (name, overrides) in enumerate(extreme):
         scenes.append(scene(name, "camera", next(fonts), grid(Bracket.PAREN, mixed(3, 3, 300 + index)), **overrides))
 
-    # 9. The same matrix in every font that works here.
-    same = [[int_cell(1), frac_cell(2, 3), int_cell(-4)],
-            [o("x_1"), int_cell(50), frac_cell(7, 8)]]
+    # 9. The same matrix in every font that works here, with one of every kind
+    #    of number, so that each font shows its point and its comma.
+    same = [[int_cell(1), frac_cell(2, 3), float_cell(-12, "5")],
+            [o("x_1"), float_cell(1, "25", comma=True), frac_cell(7, 8)]]
     scenes += [scene(f"font-{font}", "fonts", font, grid(Bracket.PAREN, same)) for font in available_fonts]
+
+    # 10. `float_member`: decimal numbers with a dot and with a comma, from one
+    #     digit after the point to the limit of three, and beside integers and
+    #     fractions in rows that touch. This group comes last, so that the scenes
+    #     above it keep the font they were given.
+    figures = (
+        ((5, "5"), (123, "4"), (12, "34"), (0, "75")),
+        ((9, "125"), (48, "2"), (-3, "6"), (100, "05")),
+        ((123, "45"), (12, "345"), (1, "234"), (-99, "999")),
+    )
+    for label, comma in (("dot", False), ("comma", True)):
+        cells = [[float_cell(whole, digits, comma) for whole, digits in row] for row in figures]
+        scenes.append(scene(f"float-{label}", "floats", next(fonts), grid(Bracket.PAREN, cells, vseps=(1,))))
+    scenes.append(scene("float-mixed", "floats", next(fonts), grid(Bracket.BRACKET, [
+        [float_cell(12, "5", True), int_cell(3), frac_cell(1, 2)],
+        [int_cell(-40), float_cell(-3, "75", True), int_cell(7)],
+        [frac_cell(2, 3), int_cell(15), float_cell(0, "125", True)],
+    ], row_gap=0.0)))
 
     names = [item.name for item in scenes]
     if len(set(names)) != len(names):

@@ -1,9 +1,14 @@
 """Build a dataset from scenes: images, YOLO labels, JSON records and overlays.
 
     python -m tools.make_dataset corpus --out data/generated/corpus_v0
+    python -m tools.make_dataset random --count 6000 --out data/generated/train_v0
 
 A scene that comes out wrong is never written: `build_scene` checks its boxes
-against the scene's definition first.
+against the scene's definition first. In a training set, the next numbered scene
+is built in its place.
+
+A training set has two parts, train and val: images/train, images/val, and their
+labels in labels/train and labels/val, as `dataset.yaml` says.
 """
 from __future__ import annotations
 
@@ -17,7 +22,7 @@ import tempfile
 import zlib
 from collections import Counter
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict
 from pathlib import Path
 
@@ -28,7 +33,9 @@ from PIL import Image, ImageDraw, ImageFont
 from .check_tex import working_fonts
 from .compose import FONT_DIR, Example, compose
 from .corpus import corpus
-from .matrix_spec import (CLASSES, CLASS_ID, IMAGE_SIZE, LINE_BOX_PX_AT_416, MATRIX_CLASS, NO_MATRIX_EM, Scene)
+from .matrix_spec import (
+    CLASSES, CLASS_ID, IMAGE_SIZE, LINE_BOX_PX_AT_416, MATRIX_CLASS, NO_MATRIX_EM, Scene, random_scene,
+)
 from .other_content import Box
 from .render_tex import FONT_PT, find_tex_bin, render_matrix, render_snippet
 from .tex_fonts import get_font
@@ -36,6 +43,7 @@ from .tex_fonts import get_font
 MATRIX_IDS = {CLASS_ID[name] for name in MATRIX_CLASS.values()}
 
 FOLDERS = ("images", "labels", "json", "overlays", "sheets")
+SPLIT_FOLDERS = ("images", "labels", "overlays")  # these have a subfolder for every part of a training set
 
 # BGR colours of the classes on the overlays.
 CLASS_COLOURS = {
@@ -49,6 +57,7 @@ CLASS_COLOURS = {
     "hsep": (60, 200, 170),
     "int_member": (230, 130, 50),
     "frac_member": (220, 210, 60),
+    "float_member": (235, 60, 120),
     "other_member": (220, 70, 200),
 }
 IGNORED_COLOUR = (150, 150, 150)
@@ -108,6 +117,12 @@ def _overlaps(a: Box, b: Box) -> bool:
     return min(width, height) > 0.25 * thinnest
 
 
+def _on_edge(box: Box, size: int) -> bool:
+    """Whether a box reaches the border of the image."""
+    x0, y0, x1, y1 = box
+    return x0 <= 0 or y0 <= 0 or x1 >= size or y1 >= size
+
+
 def verify_example(scene: Scene, example: Example, size: int = IMAGE_SIZE) -> list[str]:
     """What is wrong with a built example. An empty list means nothing is."""
     problems = []
@@ -129,12 +144,19 @@ def verify_example(scene: Scene, example: Example, size: int = IMAGE_SIZE) -> li
         # A misaligned matrix is one box for the whole of it, and nothing else.
         if [i.class_id for i in example.instances] != [CLASS_ID["misaligned_matrix"]]:
             problems.append("a misaligned scene must have exactly one label, the whole matrix")
+        elif scene.camera.cut_off and not _on_edge(example.instances[0].box, size):
+            # Then it was placed too far inside, or so far outside that nothing is left of it.
+            problems.append("a matrix meant to be cut off does not reach the edge of the image")
         return problems
 
     whole = [i for i in example.instances if i.class_id in MATRIX_IDS]
     if len(whole) != 1:
         problems.append(f"expected one matrix box, found {len(whole)}")
         return problems
+    for instance in example.instances:
+        if _on_edge(instance.box, size):
+            # Only a misaligned matrix may run over the edge; a normal one is shrunk to stay clear of it.
+            problems.append(f"a {CLASSES[instance.class_id]} box {instance.box} reaches the edge of the image")
 
     members = {i.cell: i for i in example.instances if i.cell is not None}
     expected = {(r, c): cell for r, c, cell in matrix.cells()}
@@ -294,6 +316,56 @@ def _write_jpg(path: Path, image: np.ndarray, quality: int) -> None:
     path.write_bytes(encoded.tobytes())
 
 
+def _write_scene(out: Path, scene: Scene, example: Example, with_overlay: bool = True,
+                 part: str = "") -> tuple[np.ndarray | None, dict]:
+    """Write one built scene: image, labels, overlay and JSON. The image, the labels
+    and the overlay go into the part `part` of the set; the JSON records stay together.
+    Returns the overlay and the JSON record.
+
+    The JSON file comes last: while it is missing, the scene is not done.
+    """
+    name = scene.name
+    stem = f"{part}/{name}" if part else name
+
+    _write_jpg(out / "images" / f"{stem}.jpg", example.image, 97)
+    lines = yolo_lines(example)
+    (out / "labels" / f"{stem}.txt").write_text("".join(line + "\n" for line in lines), encoding="ascii")
+    drawing = None
+    if with_overlay:
+        drawing = overlay(example)
+        _write_jpg(out / "overlays" / f"{stem}.jpg", drawing, 92)
+    record = scene_record(scene, example)
+    (out / "json" / f"{name}.json").write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
+    return drawing, record
+
+
+def _summary_text(records: dict[str, dict], expected: int, fonts: Sequence[str], failed: dict[str, str],
+                  parts: Sequence[tuple[str, int]] = (), replaced: Sequence[tuple[str, str]] = ()) -> str:
+    """What a dataset holds: scenes, and instances per class and per group."""
+    counts: Counter[str] = Counter()
+    group_counts: Counter[str] = Counter()
+    for record in records.values():
+        counts.update(instance["class"] for instance in record["instances"])
+        group_counts[record["group"]] += len(record["instances"])
+    text = [
+        f"{len(records)} of {expected} scenes generated.",
+        *(f"Part {name}: {total} scenes." for name, total in parts),
+        f"Fonts: {', '.join(fonts)}.",
+        "",
+        "Instances per class:",
+        *(f"  {class_id:2d}  {name:<18} {counts.get(name, 0)}" for class_id, name in enumerate(CLASSES)),
+        "",
+        "Instances per group:",
+        *(f"  {group:<18} {total}" for group, total in group_counts.items()),
+    ]
+    if replaced:
+        text += ["", f"Replaced: {len(replaced)} scenes were not built, and the next number took their place:"]
+        text += [f"  {name}: {message}" for name, message in replaced]
+    if failed:
+        text += ["", "Failed:"] + [f"  {name}: {message}" for name, message in failed.items()]
+    return "\n".join(text) + "\n"
+
+
 # ---------------------------------------------------------------------------
 # The corpus.
 # ---------------------------------------------------------------------------
@@ -332,48 +404,184 @@ def build_corpus(out: Path, jobs: int, report: Callable[[str], None] = print) ->
     finally:
         cv2.setNumThreads(opencv_threads)
 
-    failed, index = [], []
+    failed, index, records = [], [], {}
     by_group: dict[str, list[tuple[str, np.ndarray]]] = {}
-    counts: Counter[str] = Counter()
-    group_counts: Counter[str] = Counter()
     for scene in scenes:
         result = built[scene.name]
         if isinstance(result, BaseException):
             failed.append(scene.name)
             continue
-        name = scene.name
-        _write_jpg(out / "images" / f"{name}.jpg", result.image, 97)
-        lines = yolo_lines(result)
-        (out / "labels" / f"{name}.txt").write_text("".join(line + "\n" for line in lines), encoding="ascii")
-        record = scene_record(scene, result)
-        (out / "json" / f"{name}.json").write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
-        drawing = overlay(result)
-        _write_jpg(out / "overlays" / f"{name}.jpg", drawing, 92)
-        by_group.setdefault(scene.group, []).append((name, drawing))
-        counts.update(CLASSES[i.class_id] for i in result.instances)
-        group_counts[scene.group] += len(result.instances)
-        index.append({"name": name, "group": scene.group, "font": scene.font,
-                      "file": f"images/{name}.jpg", "instances": len(result.instances)})
+        drawing, record = _write_scene(out, scene, result)
+        by_group.setdefault(scene.group, []).append((scene.name, drawing))
+        records[scene.name] = record
+        index.append({"name": scene.name, "group": scene.group, "font": scene.font,
+                      "file": f"images/{scene.name}.jpg", "instances": len(result.instances)})
     for group, items in by_group.items():
         _write_jpg(out / "sheets" / f"{group}.jpg", contact_sheet(items), 90)
 
     (out / "index.json").write_text(json.dumps(index, indent=1), encoding="utf-8")
-    summary = [
-        f"{len(scenes) - len(failed)} of {len(scenes)} scenes generated.",
-        f"Fonts: {', '.join(fonts)}.",
-        "",
-        "Instances per class:",
-        *(f"  {class_id:2d}  {name:<18} {counts.get(name, 0)}" for class_id, name in enumerate(CLASSES)),
-        "",
-        "Instances per group:",
-        *(f"  {group:<18} {total}" for group, total in group_counts.items()),
-    ]
-    if failed:
-        summary += ["", "Failed:"] + [f"  {name}: {built[name]}" for name in failed]
-    text = "\n".join(summary) + "\n"
+    text = _summary_text(records, len(scenes), fonts, {name: str(built[name]) for name in failed})
     (out / "summary.txt").write_text(text, encoding="utf-8")
     report("\n" + text.rstrip())
     return failed
+
+
+# ---------------------------------------------------------------------------
+# The training set.
+# ---------------------------------------------------------------------------
+
+# Sample sheets, for browsing a large set: this many, with this many scenes each.
+SAMPLE_SHEETS, SCENES_PER_SHEET = 10, 12
+# The parts of a set, and the scenes that go to the second: every scene whose
+# number is a multiple of this.
+PARTS = ("train", "val")
+VALIDATION_EVERY = 10
+KIND = {"random": "matrix", "random_misaligned": "misaligned", "random_negative": "negative"}
+
+
+def numbered_scene(number: int, fonts: Sequence[str]) -> Scene:
+    """The random scene number `number`.
+
+    The number is the seed, so every scene can be built again on its own. It
+    also ends the name of its files: matrix_000123, misaligned_000123, negative_000123.
+    """
+    scene = random_scene(random.Random(number), fonts)
+    scene.name = f"{KIND[scene.group]}_{number:06d}"
+    return scene
+
+
+def number_of(name: str) -> int:
+    """The number in the name of a numbered scene."""
+    return int(name.rsplit("_", 1)[1])
+
+
+def split_of(number: int, validation_every: int = VALIDATION_EVERY) -> str:
+    """The part of a set that scene number `number` goes to."""
+    return "val" if validation_every > 0 and number % validation_every == 0 else "train"
+
+
+def _write_class_files(out: Path, validation_every: int = VALIDATION_EVERY) -> None:
+    """The names of the classes, as a trainer or a tool that shows labels wants them."""
+    (out / "classes.txt").write_text("\n".join(CLASSES) + "\n", encoding="utf-8")
+    if validation_every <= 0:
+        return  # without a validation part there is nothing a trainer could check its progress against
+    names = "\n".join(f"  {class_id}: {name}" for class_id, name in enumerate(CLASSES))
+    (out / "dataset.yaml").write_text(
+        "# For Ultralytics YOLO trainers. The folder of this file is the dataset.\n"
+        "# The labels of an image are in labels/, under the same name and in the same part.\n"
+        "train: images/train\n"
+        "val: images/val\n"
+        "names:\n" + names + "\n", encoding="utf-8")
+
+
+def build_random(out: Path, count: int, first_seed: int = 0, jobs: int | None = None, overlays: bool = True,
+                 resume: bool = False, validation_every: int = VALIDATION_EVERY,
+                 report: Callable[[str], None] = print) -> list[tuple[str, str]]:
+    """Write `count` random scenes to `out`: a training set. Returns the scenes that
+    could not be built and were replaced, each with the reason.
+
+    The scenes are numbered from `first_seed`, and every `validation_every`-th
+    goes to the validation part. A scene that does not pass its checks is not
+    written, and the next number is built in its place: that is where numbers
+    are missing. A scene is complete when its JSON file is there. So a run that
+    was cut short goes on where it stopped when it is called again with `resume`.
+    """
+    tex_bin = find_tex_bin()
+    if tex_bin is None:
+        raise RuntimeError("LaTeX was not found. Install TinyTeX or set TEXBIN.")
+    report("Checking which fonts can be typeset here:")
+    fonts = working_fonts(tex_bin, report=report)
+    if not fonts:
+        raise RuntimeError("no font could be typeset, so nothing can be generated.")
+    if out.exists() and any(out.iterdir()):
+        if not (resume and (out / "json").is_dir()):
+            raise RuntimeError(f"{out} is not empty. Remove it first, so that no stale files are left behind, "
+                               "or run again with --resume to finish it.")
+    parts = [part for part in PARTS if validation_every > 0 or part == "train"]
+    for folder in FOLDERS:
+        for part in parts if folder in SPLIT_FOLDERS else ("",):
+            (out / folder / part).mkdir(parents=True, exist_ok=True)
+    jobs = default_jobs() if jobs is None else jobs
+
+    def complete() -> list[tuple[int, str]]:
+        """The number and the name of every scene that is complete, in the order of the numbers."""
+        return sorted((number_of(path.stem), path.stem) for path in (out / "json").glob("*.json"))
+
+    written = complete()
+    number = written[-1][0] + 1 if written else first_seed
+    # Numbers go missing where a scene is replaced, so more are tried than are wanted.
+    last_number = number + 2 * max(count - len(written), 0)
+    report(f"\nBuilding {count - len(written)} of {count} scenes, {jobs} at a time:")
+    replaced: list[tuple[str, str]] = []
+    step = max(1, (count - len(written)) // 50)
+    opencv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)  # the scenes already run in parallel
+    try:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            pending: dict[Future, Scene] = {}
+
+            def feed() -> None:
+                # Enough scenes in hand to keep every worker busy, and never more than the set still needs.
+                nonlocal number
+                while len(pending) < 2 * jobs and len(written) + len(pending) < count and number <= last_number:
+                    scene = numbered_scene(number, fonts)
+                    pending[pool.submit(build_scene, scene, tex_bin, number)] = scene
+                    number += 1
+
+            feed()
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    scene = pending.pop(future)
+                    built = number_of(scene.name)
+                    try:
+                        example = future.result()
+                    except Exception as exc:
+                        replaced.append((scene.name, str(exc)))
+                        report(f"REJECTED {scene.name}: {exc}")
+                        continue
+                    _write_scene(out, scene, example, overlays, split_of(built, validation_every))
+                    written.append((built, scene.name))
+                    if len(written) % step == 0 or len(written) == count:
+                        report(f"  {len(written)} of {count}")
+                feed()
+    finally:
+        cv2.setNumThreads(opencv_threads)
+
+    # The index and the summary are made from what is on disk, so they also
+    # cover the scenes an earlier run wrote.
+    records, index = {}, []
+    for scene_number, name in complete():
+        part = split_of(scene_number, validation_every)
+        records[name] = json.loads((out / "json" / f"{name}.json").read_text(encoding="utf-8"))
+        index.append({"name": name, "number": scene_number, "split": part, "group": records[name]["group"],
+                      "font": records[name]["font"], "file": f"images/{part}/{name}.jpg",
+                      "instances": len(records[name]["instances"]),
+                      "classes": sorted({item["class"] for item in records[name]["instances"]})})
+    if overlays and index:
+        # Sample sheets spread over the whole set, to browse it.
+        spread = SAMPLE_SHEETS * SCENES_PER_SHEET
+        places = sorted({place * (len(index) - 1) // (spread - 1) for place in range(spread)})
+        for sheet, start in enumerate(range(0, len(places), SCENES_PER_SHEET), start=1):
+            items = []
+            for place in places[start:start + SCENES_PER_SHEET]:
+                entry = index[place]
+                drawing = cv2.imread(str(out / "overlays" / entry["split"] / f"{entry['name']}.jpg"))
+                if drawing is not None:
+                    items.append((entry["name"], drawing))
+            if items:
+                _write_jpg(out / "sheets" / f"sample_{sheet:02d}.jpg", contact_sheet(items), 90)
+
+    _write_class_files(out, validation_every)
+    (out / "index.json").write_text(json.dumps(index, indent=1), encoding="utf-8")
+    part_totals = [(part, sum(entry["split"] == part for entry in index)) for part in parts]
+    text = _summary_text(records, count, fonts, {}, part_totals, replaced)
+    (out / "summary.txt").write_text(text, encoding="utf-8")
+    report("\n" + text.rstrip())
+    if len(index) < count:
+        raise RuntimeError(f"only {len(index)} of {count} scenes could be built from numbers up to {last_number}. "
+                           "The reasons are in the summary.")
+    return replaced
 
 
 def default_jobs() -> int:
@@ -386,13 +594,26 @@ def main(argv: list[str] | None = None) -> int:
     corpus_command = commands.add_parser("corpus", help="the fixed list of scenes that covers every class")
     corpus_command.add_argument("--out", type=Path, default=Path("data/generated/corpus_v0"))
     corpus_command.add_argument("--jobs", type=int, default=default_jobs(), help="scenes built at once")
+    random_command = commands.add_parser("random", help="random scenes, as many as asked for: the training set")
+    random_command.add_argument("--count", type=int, required=True, help="how many scenes")
+    random_command.add_argument("--out", type=Path, required=True)
+    random_command.add_argument("--seed", type=int, default=0, help="number of the first scene; they are numbered on from it")
+    random_command.add_argument("--jobs", type=int, default=default_jobs(), help="scenes built at once")
+    random_command.add_argument("--no-overlays", action="store_true", help="write no overlay images and no sample sheets")
+    random_command.add_argument("--resume", action="store_true", help="finish a folder that holds part of the set")
+    random_command.add_argument("--val-every", type=int, default=VALIDATION_EVERY,
+                                help="every n-th scene goes to the validation part; 0 for none")
     args = parser.parse_args(argv)
     try:
-        failed = build_corpus(args.out, args.jobs)
+        if args.command == "corpus":
+            return 1 if build_corpus(args.out, args.jobs) else 0
+        if args.val_every < 0:
+            raise RuntimeError("--val-every cannot be negative.")
+        build_random(args.out, args.count, args.seed, args.jobs, not args.no_overlays, args.resume, args.val_every)
     except RuntimeError as exc:
         print(exc, file=sys.stderr)
         return 1
-    return 1 if failed else 0
+    return 0
 
 
 if __name__ == "__main__":

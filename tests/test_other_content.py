@@ -1,10 +1,13 @@
 import random
+import re
 
 import numpy as np
 import pytest
 
 from tools import other_content as oc
-from tools.matrix_spec import CAMERA_BLUR_PX, CAMERA_DEFOCUS_PX, int_cell, random_numeric_cell
+from tools.matrix_spec import (
+    CAMERA_BLUR_PX, CAMERA_DEFOCUS_PX, int_cell, random_float, random_numeric_cell,
+)
 
 
 def _numeric(rng):
@@ -35,7 +38,7 @@ def test_unclear_cells_start_from_an_ordinary_entry_and_carry_a_style():
 @pytest.mark.parametrize("latex, text", [
     (r"x_1", "x_1"), (r"\sin x", "sin x"), (r"\alpha\beta", "αβ"), (r"1{,}000", "1,000"),
     (r"\mathbb{R}", "R"), (r"\sqrt{2}", "√(2)"), (r"\pm 5", "±5"), (r"e^{t}", "e^t"),
-    (r"\frac{a+b}{2}", "a+b/2"), (r"\left|x\right|", "|x|"), (r"\{1, 2\}", "{1, 2}"),
+    (r"\frac{a+b}{2}", "a+b/2"), (r"\left|x\right|", "|x|"), (r"\{1, 2\}", "{1, 2}"), (r"1\,000", "1 000"),
 ])
 def test_plain_text_strips_latex(latex, text):
     assert oc.plain(latex) == text
@@ -88,3 +91,32 @@ def test_distractors_are_never_matrices():
         item = oc.random_distractor(random.Random(seed))
         assert item.where in ("above", "below", "left", "right")
         assert r"\\" not in item.latex and item.text
+
+
+def test_the_font_check_asks_for_every_command_the_generator_can_write():
+    """A font is trusted once it has typeset the check's matrix. So that matrix
+    must use every command the generator can put into a cell. Otherwise a font
+    that lacks one of them passes the check and fails later on a scene, as the
+    typewriter face of Times did."""
+    from tools.check_tex import probe_matrix
+
+    def asked_for(latex):
+        return set(re.findall(r"\\[A-Za-z,;]+", latex)) | {sign for sign in "^_./," if sign in latex}
+
+    asked = set()
+    for _, _, cell in probe_matrix().cells():
+        asked |= asked_for(cell.latex)
+    for seed in range(2000):
+        cells = [oc.random_other(random.Random(seed), _numeric), random_float(random.Random(seed), comma=bool(seed % 2))]
+        for cell in cells:
+            missing = asked_for(cell.latex) - asked
+            assert not missing, f"'{cell.latex}' uses {sorted(missing)}, which the font check never typesets"
+
+
+def test_an_other_member_is_never_a_decimal_number():
+    """A decimal number is `float_member`. A cell that reads like one could not be
+    told from it, so it must not be labelled `other_member`."""
+    for seed in range(3000):
+        cell = oc.random_other(random.Random(seed), _numeric)
+        if cell.unclear is None:  # an unclear cell hides an ordinary entry of any kind
+            assert not re.search(r"\d(\.|\{,\})\d", cell.latex), cell.latex

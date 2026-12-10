@@ -24,7 +24,7 @@ import numpy as np
 import pymupdf
 
 from .matrix_spec import Bracket, Matrix
-from .other_content import Box, apply_unclear, ink_bbox
+from .other_content import INK_THRESHOLD, Box, apply_unclear, ink_bbox
 from .tex_fonts import Font
 
 # LaTeX's default font size, in points; one em is this many points.
@@ -35,6 +35,16 @@ CELL_REACH_EM = 0.15
 # How far an unclear effect may spread from a cell's marks, in em. The gap
 # between two cells is 1 em, so this stays clear of the neighbour.
 EFFECT_REACH_EM = 0.4
+# The ink of a row runs a little below the box TeX reports for it: the round
+# bottom of a fraction's denominator dips under its baseline, by up to 0.09 em in
+# the fonts used here, and a descender ends right on the edge. So a row can leave
+# a trace of that much at the top of the band of the row below, give or take the
+# pixel row the mark under it is rounded to. An integer or a fraction begins and
+# ends with a digit, one connected stroke from its top down and up from its foot,
+# so nothing of theirs can pass for such a trace. The dot of an i or a j starts a
+# tenth of an em below the top of its row and is as thick again, which reaches
+# well past what a trace may cover.
+TRACE_EM = 0.1
 # A separator is a run of ink that covers this share of the matrix's extent.
 RULE_COVERAGE = 0.6
 # Ink darker than this counts as part of a rule.
@@ -295,6 +305,33 @@ def _find_rule(ink: np.ndarray, x0: float, x1: float, y0: float, y1: float,
     return ink_bbox(ink, (x0, y0 + first, x1, y0 + last + 1))
 
 
+def clear_of_neighbours(profile: np.ndarray, y0: int, y1: int, em_px: float) -> tuple[int, int]:
+    """The band of one cell, from y0 to y1, without the traces of the rows above and below it.
+
+    `profile` holds, for each row of the plate, the darkest ink in the cell's
+    columns. The lowest ink of a row reaches the mark TeX puts under it, and that
+    mark is rounded to a whole pixel row. So the first row of a band can hold the
+    last trace of the row above, and its last row the first trace of the row
+    below. A trace is thin, joined on to the neighbour's ink, and cut off from
+    the cell's own ink by a blank row.
+    """
+    inked = profile > INK_THRESHOLD
+    trace = 1 + TRACE_EM * em_px
+    if y0 > 0 and inked[y0]:
+        end = y0
+        while end < y1 and inked[end]:
+            end += 1
+        if end < y1 and inked[y0 - 1] and end - y0 <= trace:
+            y0 = end
+    if y1 < len(inked) and inked[y1 - 1]:
+        start = y1 - 1
+        while start > y0 and inked[start - 1]:
+            start -= 1
+        if start > y0 and inked[y1] and y1 - start <= trace:
+            y1 = start
+    return y0, y1
+
+
 def measure_matrix(ink: np.ndarray, marks: dict[str, tuple[float, float]], matrix: Matrix,
                    em_px: float) -> dict:
     """Work out every box of a rasterised matrix from its marks and its ink."""
@@ -351,8 +388,9 @@ def measure_matrix(ink: np.ndarray, marks: dict[str, tuple[float, float]], matri
     members: dict[tuple[int, int], Box] = {}
     for r, c, _ in matrix.cells():
         reach = CELL_REACH_EM * em_px
-        box = ink_bbox(ink, (int(left(r, c) - reach), bands[r][0],
-                             int(right(r, c) + reach) + 1, bands[r][1]))
+        x0, x1 = max(int(left(r, c) - reach), 0), min(int(right(r, c) + reach) + 1, width)
+        y0, y1 = clear_of_neighbours(ink[:, x0:x1].max(axis=1), *bands[r], em_px)
+        box = ink_bbox(ink, (x0, y0, x1, y1))
         if box is None:
             raise GeometryError(f"no ink in cell r{r}c{c}")
         members[(r, c)] = box
@@ -387,10 +425,19 @@ def render_matrix(matrix: Matrix, font: Font, tex_bin: Path, workdir: Path, targ
         reach = EFFECT_REACH_EM * em_px
         window = (int(marks[f"r{r}c{c}:L"][0] - reach), geometry["bands"][r][0],
                   int(marks[f"r{r}c{c}:R"][0] + reach) + 1, geometry["bands"][r][1])
-        members[(r, c)] = apply_unclear(
+        apply_unclear(
             cell.unclear, ink, window, members[(r, c)], em_px, rng,
             donors[:index] + donors[index + 1:],
         )
+        # The effect may spread over the whole band, but the box of the cell
+        # still leaves out the traces of the rows above and below it.
+        y0, y1 = clear_of_neighbours(ink[:, max(window[0], 0):window[2]].max(axis=1),
+                                     *geometry["bands"][r], em_px)
+        box = ink_bbox(ink, (window[0], y0, window[2], y1))
+        if box is None:
+            # The effect wiped the cell out altogether, so there is nothing left to draw a box around.
+            raise GeometryError(f"cell r{r}c{c} is blank after its {cell.unclear.value} effect")
+        members[(r, c)] = box
 
     return Plate(ink, ink_bbox(ink, (0, 0, ink.shape[1], ink.shape[0])), em_px, zoom,
                  members, geometry["vrules"], [geometry["hrules"][k] for k in matrix.hseps])
