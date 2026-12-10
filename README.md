@@ -26,4 +26,112 @@ The data is copied unchanged from the old project.
 - All 27 annotated pages are full pages of 1240×1754 pixels. The app will frame a single
   matrix instead, so these pages are not in the framing the detector will see.
 
+## Generator
+
+`tools/` makes training images: a matrix typeset with LaTeX, put on a page and
+photographed with a simulated camera. Every box comes from the typesetter, so the
+labels are exact.
+
+### Setup
+
+1. Python 3.10 or newer: `python -m venv .venv`, then
+   `.venv/Scripts/pip install -r requirements.txt`.
+2. [TinyTeX](https://yihui.org/tinytex/), installed per user without administrator
+   rights. It is called by its full path, so `PATH` is left alone. Another TeX can be
+   named with the `TEXBIN` environment variable.
+3. The TeX packages the fonts need:
+   `tlmgr install $(python -m tools.check_tex --packages)`.
+4. `python -m tools.check_tex` typesets a test matrix in every font and says which
+   ones work. The dataset is built with those; a font that fails is dropped.
+
+The surrounding page text uses the fonts that come with Windows.
+
+### Build
+
+    python -m tools.make_dataset corpus --out data/generated/corpus_v0
+
+The corpus is 97 fixed scenes that together cover every class and every variation
+below. Each scene is seeded from its name, so the output is repeatable. The folder
+must be new or empty.
+
+| Folder | Content |
+|---|---|
+| `images/` | 832×832 JPEG, twice the 416 px the detector sees |
+| `labels/` | YOLO labels: class, centre and size of each box |
+| `json/` | the whole scene: matrix, cells, camera settings, every box and the cell it belongs to |
+| `overlays/` | the image with its boxes drawn; each box has its class id at the top-left corner |
+| `sheets/` | contact sheets, one per group, to review the corpus; the key to the colours is at the bottom |
+| `summary.txt`, `index.json` | counts per class and group, and the list of scenes |
+
+`pytest` runs the unit tests. The ones that typeset are skipped when LaTeX is not
+installed.
+
+### Classes
+
+| Id | Class | Box around |
+|---|---|---|
+| 0 | `matrix_plain` | a well-framed matrix without delimiters |
+| 1 | `matrix_paren` | the same in `( )` |
+| 2 | `matrix_bracket` | the same in `[ ]` |
+| 3 | `matrix_bars` | the same in single bars |
+| 4 | `matrix_double_bars` | the same in double bars |
+| 5 | `misaligned_matrix` | any matrix that is too far, too crooked or cut off; one box for the whole of it |
+| 6 | `vsep` | a vertical separator rule |
+| 7 | `hsep` | a horizontal separator rule |
+| 8 | `int_member` | a cell holding an integer |
+| 9 | `frac_member` | a cell holding a stacked fraction, rule included |
+| 10 | `other_member` | a cell holding anything else, or something unreadable |
+
+A matrix without delimiters has at least two rows and two columns. A row matrix is
+delimited and its numbers are separated by spaces. A single-row list with commas is
+not a matrix and gets no label, whether it holds numbers or letters. Neither do
+letter lists, sets in braces, `|x|`, expressions in parentheses and ordinary text.
+
+Separator boxes are 16 px thick at the detector's 416 px input, so in a dense matrix
+they can overlap the boxes of the neighbouring cells.
+
+### What varies
+
+- **Brackets**: the five types, equally likely.
+- **Shape**: 1 to 6 rows and columns, row and column matrices, dense 6×6.
+- **Content**: integers, stacked fractions, and `other_member` cells: symbols with
+  subscripts, Greek letters, letter styles, expressions, functions, decimals and
+  other number forms.
+- **Unclear cells**, which are also `other_member`: glyphs printed on top of each
+  other, a scribble, a blur that no camera could produce, a struck-through entry.
+- **Fractions** in two looks: full size, and the small style LaTeX gives inside a
+  matrix by default. Rows of full-size fractions come set tight, as LaTeX sets
+  them, or with room added.
+- **Separators**: vertical, horizontal, both, with and without extra space around
+  the rule.
+- **Framing**: turn of up to 3°, slight perspective, and the misaligned cases:
+  fill of 18 to 45% of the frame, 6 to 40°, strong perspective, or cut by the edge.
+  In random runs a crooked matrix is mostly a little too crooked: 30% of these
+  tilt by 6 to 9° and 43% by 6 to 12°. Between the two ranges nothing is
+  generated (3 to 6°, 45 to 55% fill, 4 to 8% perspective), so the detector is
+  never asked to tell apart shots that look alike.
+  Tilt is kept small because the detector gives upright boxes: at 8° a matrix box
+  is 16% larger than need be, and cells one above the other start to overlap.
+- **Camera**: defocus and motion blur, low light, noise, glare, shadow, colour
+  cast, JPEG quality.
+- **Paper**: white, cream, grey and yellow, plain, ruled and grid.
+- **Fonts**: Computer Modern, Latin Modern, Times, STIX Two, Kp-fonts, Palatino,
+  Libertine, and one handwriting-style font.
+- **Around the matrix**: a page of Russian or English text, and sometimes a list
+  or a set that must not be detected.
+
+### Code
+
+| File | Purpose |
+|---|---|
+| `tools/matrix_spec.py` | what a scene contains, the classes, and the random sampler used for large runs |
+| `tools/other_content.py` | the content of `other_member` cells and the effects that make a cell unclear |
+| `tools/tex_fonts.py` | the fonts and the TeX packages they need |
+| `tools/render_tex.py` | LaTeX from a spec, and the boxes read back from TeX and from the ink |
+| `tools/compose.py` | paper, text, the camera, and the mapping of every box into the photo |
+| `tools/corpus.py` | the fixed list of coverage scenes |
+| `tools/check_tex.py` | which fonts work on this machine |
+| `tools/make_dataset.py` | the command that writes a dataset, and the checks every scene must pass |
+
 Generated datasets, training output and model files are not committed. See `.gitignore`.
+The coverage corpus is in `data/generated/corpus_v0`.
