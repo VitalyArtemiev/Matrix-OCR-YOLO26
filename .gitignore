@@ -1,6 +1,10 @@
 # Generated datasets, training output and model files stay out of git,
-# so that clones stay small.
-data/generated/
+# so that clones stay small. The contact sheets of the coverage corpus are
+# the exception: they show every class in ten files.
+data/generated/*
+!data/generated/corpus_v0/
+data/generated/corpus_v0/*
+!data/generated/corpus_v0/sheets/
 runs/
 *.pt
 *.h5
