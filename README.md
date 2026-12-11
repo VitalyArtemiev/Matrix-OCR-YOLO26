@@ -169,6 +169,8 @@ they can overlap the boxes of the neighbouring cells.
 | `tools/corpus.py` | the fixed list of coverage scenes |
 | `tools/check_tex.py` | which fonts work on this machine |
 | `tools/make_dataset.py` | the command that writes a dataset, and the checks every scene must pass |
+| `tools/train.py` | trains the detector with Ultralytics' trainer, with the augmentations off that break the rules |
+| `tools/evaluate.py` | judges a trained detector on the validation part of a set: scores, the mistakes that matter in the app, the worst scenes |
 
 Generated datasets, training output and model files are not committed, with one
 exception: the ten contact sheets of the coverage corpus, in
@@ -176,3 +178,41 @@ exception: the ten contact sheets of the coverage corpus, in
 building anything. See `.gitignore`. The coverage corpus itself is in
 `data/generated/corpus_v0` and the first training set, 6,000 scenes, in
 `data/generated/train_v0` (2 GB with its overlays); both are built locally.
+
+## Training the detector
+
+`tools/` also trains the detector, judges a trained one and exports it for the
+phone. They need the environment of `requirements-train.txt`, which has
+`requirements.txt` in it.
+
+    python -m tools.train --model yolo26n --data <a training set>/dataset.yaml
+    python -m tools.evaluate --weights runs/<the run>/weights/best.pt --data <the same path>
+
+Training starts from the COCO weights of the model, at 416 px, the side the app
+uses. Under WSL, the set should be on the Linux filesystem, where its images are
+read many times faster than from a Windows drive. The trainer's defaults would
+change the photographs in four ways that break the rules of the classes: mosaic
+cuts matrices, a horizontal flip turns brackets the wrong way round, and shifts
+and scaling can make a matrix misaligned. `tools/train.py` switches these off
+and keeps the changes of colour and brightness. Everything else is the default
+of Ultralytics. The output goes to `runs/`, which git ignores.
+
+`tools/evaluate.py` writes `evaluation/` next to the weights: the mean average
+precision per class; the scenes with each mistake that matters in the app; how
+often the detector takes a well-framed matrix for a misaligned one and the
+reverse, by turn, by fill and by distance from the frame edge; and pictures of
+the worst scenes, the truth on the left and the predictions on the right.
+
+For the phone, the detector is exported to LiteRT. That needs a second
+environment, `requirements-export.txt`: its library wants a PyTorch older than
+the one the training uses, and would replace the CUDA libraries of that
+environment.
+
+    yolo export format=litert model=runs/<the run>/weights/best.pt imgsz=416
+
+The result is `best.tflite` next to the weights. `tools/evaluate.py` runs on that
+file too, which shows that it works before it goes to the phone. It finds the
+same boxes as the PyTorch model, and the counts of mistakes are the same. Only
+the mean average precision differs: Ultralytics validates a LiteRT file through
+another path than a PyTorch model and reports a higher score for it, which is
+not comparable with the PyTorch model's.
