@@ -2,13 +2,18 @@
 
     python -m tools.make_dataset corpus --out data/generated/corpus_v0
     python -m tools.make_dataset random --count 6000 --out data/generated/train_v0
+    python -m tools.make_dataset handwritten corpus --out data/generated/handwritten_corpus_v0
+    python -m tools.make_dataset handwritten random --count 6000 --out data/generated/handwritten_v0
 
-A scene that comes out wrong is never written: `build_scene` checks its boxes
-against the scene's definition first. In a training set, the next numbered scene
-is built in its place.
+A scene that comes out wrong is never written: its boxes are checked against
+its definition first. In a training set, the next numbered scene is built in
+its place.
 
 A training set has two parts, train and val: images/train, images/val, and their
 labels in labels/train and labels/val, as `dataset.yaml` says.
+
+Printed matrices need LaTeX. Handwritten ones need the digits of MNIST, which
+`python -m tools.handwriting fetch` downloads, and nothing else.
 """
 from __future__ import annotations
 
@@ -23,13 +28,14 @@ import zlib
 from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from . import handcompose, handwriting
 from .check_tex import working_fonts
 from .compose import FONT_DIR, Example, compose
 from .corpus import corpus
@@ -228,7 +234,7 @@ def _matrix_record(matrix) -> dict:
 
 def scene_record(scene: Scene, example: Example) -> dict:
     """Everything known about a built scene, for its ground-truth JSON file."""
-    return {
+    record = {
         "name": scene.name,
         "group": scene.group,
         "font": scene.font,
@@ -244,6 +250,8 @@ def scene_record(scene: Scene, example: Example) -> dict:
         "ignored": [list(box) for box in example.ignored],
         "em_px": round(example.em_px, 1),
     }
+    record.update(getattr(scene, "details", {}))  # a handwritten page tells of its pen and its paper
+    return record
 
 
 # ---------------------------------------------------------------------------
@@ -339,9 +347,12 @@ def _write_scene(out: Path, scene: Scene, example: Example, with_overlay: bool =
     return drawing, record
 
 
-def _summary_text(records: dict[str, dict], expected: int, fonts: Sequence[str], failed: dict[str, str],
+def _summary_text(records: dict[str, dict], expected: int, origin: str, failed: dict[str, str],
                   parts: Sequence[tuple[str, int]] = (), replaced: Sequence[tuple[str, str]] = ()) -> str:
-    """What a dataset holds: scenes, and instances per class and per group."""
+    """What a dataset holds: scenes, and instances per class and per group.
+
+    `origin` is the line that says what the scenes were made with.
+    """
     counts: Counter[str] = Counter()
     group_counts: Counter[str] = Counter()
     for record in records.values():
@@ -350,7 +361,7 @@ def _summary_text(records: dict[str, dict], expected: int, fonts: Sequence[str],
     text = [
         f"{len(records)} of {expected} scenes generated.",
         *(f"Part {name}: {total} scenes." for name, total in parts),
-        f"Fonts: {', '.join(fonts)}.",
+        origin,
         "",
         "Instances per class:",
         *(f"  {class_id:2d}  {name:<18} {counts.get(name, 0)}" for class_id, name in enumerate(CLASSES)),
@@ -370,16 +381,15 @@ def _summary_text(records: dict[str, dict], expected: int, fonts: Sequence[str],
 # The corpus.
 # ---------------------------------------------------------------------------
 
-def build_corpus(out: Path, jobs: int, report: Callable[[str], None] = print) -> list[str]:
-    """Write the coverage corpus to `out`. Returns the names of the scenes that failed."""
-    tex_bin = find_tex_bin()
-    if tex_bin is None:
-        raise RuntimeError("LaTeX was not found. Install TinyTeX or set TEXBIN.")
-    report("Checking which fonts can be typeset here:")
-    fonts = working_fonts(tex_bin, report=report)
-    if not fonts:
-        raise RuntimeError("no font could be typeset, so nothing can be generated.")
-    scenes = corpus(fonts)
+def build_corpus(out: Path, jobs: int, report: Callable[[str], None] = print, *,
+                 source: Source | None = None, scenes: Sequence[Scene] | None = None) -> list[str]:
+    """Write the coverage corpus to `out`. Returns the names of the scenes that failed.
+
+    Without a `source`, the scenes are printed matrices, and LaTeX is needed.
+    """
+    if source is None:
+        source, scenes = printed_source(report)
+    scenes = list(scenes or [])
     if out.exists() and any(out.iterdir()):
         raise RuntimeError(f"{out} is not empty. Remove it first, so that no stale files are left behind.")
     for folder in FOLDERS:
@@ -391,7 +401,7 @@ def build_corpus(out: Path, jobs: int, report: Callable[[str], None] = print) ->
     cv2.setNumThreads(1)  # the scenes already run in parallel
     try:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = {pool.submit(build_scene, scene, tex_bin, scene_seed(scene.name)): scene for scene in scenes}
+            futures = {pool.submit(source.build, scene, scene_seed(scene.name)): scene for scene in scenes}
             for future in as_completed(futures):
                 scene = futures[future]
                 try:
@@ -420,7 +430,7 @@ def build_corpus(out: Path, jobs: int, report: Callable[[str], None] = print) ->
         _write_jpg(out / "sheets" / f"{group}.jpg", contact_sheet(items), 90)
 
     (out / "index.json").write_text(json.dumps(index, indent=1), encoding="utf-8")
-    text = _summary_text(records, len(scenes), fonts, {name: str(built[name]) for name in failed})
+    text = _summary_text(records, len(scenes), source.origin, {name: str(built[name]) for name in failed})
     (out / "summary.txt").write_text(text, encoding="utf-8")
     report("\n" + text.rstrip())
     return failed
@@ -476,23 +486,19 @@ def _write_class_files(out: Path, validation_every: int = VALIDATION_EVERY) -> N
 
 def build_random(out: Path, count: int, first_seed: int = 0, jobs: int | None = None, overlays: bool = True,
                  resume: bool = False, validation_every: int = VALIDATION_EVERY,
-                 report: Callable[[str], None] = print) -> list[tuple[str, str]]:
+                 report: Callable[[str], None] = print, *, source: Source | None = None) -> list[tuple[str, str]]:
     """Write `count` random scenes to `out`: a training set. Returns the scenes that
     could not be built and were replaced, each with the reason.
 
+    Without a `source`, the scenes are printed matrices, and LaTeX is needed.
     The scenes are numbered from `first_seed`, and every `validation_every`-th
     goes to the validation part. A scene that does not pass its checks is not
     written, and the next number is built in its place: that is where numbers
     are missing. A scene is complete when its JSON file is there. So a run that
     was cut short goes on where it stopped when it is called again with `resume`.
     """
-    tex_bin = find_tex_bin()
-    if tex_bin is None:
-        raise RuntimeError("LaTeX was not found. Install TinyTeX or set TEXBIN.")
-    report("Checking which fonts can be typeset here:")
-    fonts = working_fonts(tex_bin, report=report)
-    if not fonts:
-        raise RuntimeError("no font could be typeset, so nothing can be generated.")
+    if source is None:
+        source, _ = printed_source(report)
     if out.exists() and any(out.iterdir()):
         if not (resume and (out / "json").is_dir()):
             raise RuntimeError(f"{out} is not empty. Remove it first, so that no stale files are left behind, "
@@ -524,8 +530,8 @@ def build_random(out: Path, count: int, first_seed: int = 0, jobs: int | None = 
                 # Enough scenes in hand to keep every worker busy, and never more than the set still needs.
                 nonlocal number
                 while len(pending) < 2 * jobs and len(written) + len(pending) < count and number <= last_number:
-                    scene = numbered_scene(number, fonts)
-                    pending[pool.submit(build_scene, scene, tex_bin, number)] = scene
+                    scene = source.make(number)
+                    pending[pool.submit(source.build, scene, number)] = scene
                     number += 1
 
             feed()
@@ -575,7 +581,7 @@ def build_random(out: Path, count: int, first_seed: int = 0, jobs: int | None = 
     _write_class_files(out, validation_every)
     (out / "index.json").write_text(json.dumps(index, indent=1), encoding="utf-8")
     part_totals = [(part, sum(entry["split"] == part for entry in index)) for part in parts]
-    text = _summary_text(records, count, fonts, {}, part_totals, replaced)
+    text = _summary_text(records, count, source.origin, {}, part_totals, replaced)
     (out / "summary.txt").write_text(text, encoding="utf-8")
     report("\n" + text.rstrip())
     if len(index) < count:
@@ -584,8 +590,85 @@ def build_random(out: Path, count: int, first_seed: int = 0, jobs: int | None = 
     return replaced
 
 
+# ---------------------------------------------------------------------------
+# Where the scenes of a dataset come from.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Source:
+    """What a dataset is made of.
+
+    `build` writes one scene and photographs it, and checks its boxes on the
+    way; `make` gives the scene of a number, for a training set; `origin` is
+    the line of the summary that says what the scenes were made with.
+    """
+
+    build: Callable[[Scene, int], Example]
+    make: Callable[[int], Scene] | None = None
+    origin: str = ""
+
+
+def printed_source(report: Callable[[str], None]) -> tuple[Source, list[Scene]]:
+    """Matrices typeset with LaTeX, which must be installed. Gives the source, and the list of coverage scenes."""
+    tex_bin = find_tex_bin()
+    if tex_bin is None:
+        raise RuntimeError("LaTeX was not found. Install TinyTeX or set TEXBIN.")
+    report("Checking which fonts can be typeset here:")
+    fonts = working_fonts(tex_bin, report=report)
+    if not fonts:
+        raise RuntimeError("no font could be typeset, so nothing can be generated.")
+    return (Source(lambda scene, seed: build_scene(scene, tex_bin, seed),
+                   lambda number: numbered_scene(number, fonts),
+                   f"Fonts: {', '.join(fonts)}."),
+            corpus(fonts))
+
+
+def handwritten_source(mnist: Path, validation_every: int = VALIDATION_EVERY,
+                       report: Callable[[str], None] = print) -> tuple[Source, list]:
+    """Matrices written by hand, from the digits of MNIST in `mnist`. LaTeX is not needed.
+
+    The pages of the validation part are written with the test digits of MNIST
+    and the others with its training digits, so the two parts share no writing.
+    """
+    missing = [name for pair in handwriting.MNIST_FILES for name in pair if not (mnist / name).is_file()]
+    if missing:
+        raise RuntimeError(f"{mnist} does not hold MNIST: {', '.join(missing)} is missing. "
+                           "Fetch it with: python -m tools.handwriting fetch")
+    report(f"Reading MNIST from {mnist}:")
+    marks = handwriting.Marks.load(mnist)
+
+    def build(scene, seed: int) -> Example:
+        example = handcompose.write_hand_scene(scene, marks, seed)
+        problems = verify_example(scene, example)
+        if problems:
+            raise SceneError(scene.name, problems)
+        return example
+
+    return (Source(build, lambda number: handcompose.numbered_hand_scene(number, validation_every),
+                   f"Handwriting: {len(marks.digits)} MNIST digits; {', '.join(handcompose.PEN_WEIGHTS)} pens; "
+                   f"{', '.join(handcompose.PAPER_WEIGHTS)} paper."),
+            handcompose.handwritten_corpus())
+
+
 def default_jobs() -> int:
     return max(1, min(os.cpu_count() or 1, 8))
+
+
+def _random_flags(command: argparse.ArgumentParser) -> None:
+    """The flags of a command that builds a training set."""
+    command.add_argument("--count", type=int, required=True, help="how many scenes")
+    command.add_argument("--out", type=Path, required=True)
+    command.add_argument("--seed", type=int, default=0, help="number of the first scene; they are numbered on from it")
+    command.add_argument("--jobs", type=int, default=default_jobs(), help="scenes built at once")
+    command.add_argument("--no-overlays", action="store_true", help="write no overlay images and no sample sheets")
+    command.add_argument("--resume", action="store_true", help="finish a folder that holds part of the set")
+    command.add_argument("--val-every", type=int, default=VALIDATION_EVERY,
+                        help="every n-th scene goes to the validation part; 0 for none")
+
+
+def _mnist_flag(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--mnist", type=Path, default=handwriting.DEFAULT_MNIST,
+                        help="the folder with the four files of MNIST; python -m tools.handwriting fetch fills it")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -594,21 +677,33 @@ def main(argv: list[str] | None = None) -> int:
     corpus_command = commands.add_parser("corpus", help="the fixed list of scenes that covers every class")
     corpus_command.add_argument("--out", type=Path, default=Path("data/generated/corpus_v0"))
     corpus_command.add_argument("--jobs", type=int, default=default_jobs(), help="scenes built at once")
-    random_command = commands.add_parser("random", help="random scenes, as many as asked for: the training set")
-    random_command.add_argument("--count", type=int, required=True, help="how many scenes")
-    random_command.add_argument("--out", type=Path, required=True)
-    random_command.add_argument("--seed", type=int, default=0, help="number of the first scene; they are numbered on from it")
-    random_command.add_argument("--jobs", type=int, default=default_jobs(), help="scenes built at once")
-    random_command.add_argument("--no-overlays", action="store_true", help="write no overlay images and no sample sheets")
-    random_command.add_argument("--resume", action="store_true", help="finish a folder that holds part of the set")
-    random_command.add_argument("--val-every", type=int, default=VALIDATION_EVERY,
-                                help="every n-th scene goes to the validation part; 0 for none")
+    _random_flags(commands.add_parser("random", help="random scenes, as many as asked for: the training set"))
+
+    handwritten = commands.add_parser("handwritten", help="matrices written by hand, from the digits of MNIST; "
+                                                          "needs no LaTeX")
+    sets = handwritten.add_subparsers(dest="set", required=True)
+    handwritten_corpus = sets.add_parser("corpus", help="the fixed list of pages that covers every class")
+    handwritten_corpus.add_argument("--out", type=Path, default=Path("data/generated/handwritten_corpus_v0"))
+    handwritten_corpus.add_argument("--jobs", type=int, default=default_jobs(), help="scenes built at once")
+    _mnist_flag(handwritten_corpus)
+    handwritten_random = sets.add_parser("random", help="random pages, as many as asked for: a training set")
+    _random_flags(handwritten_random)
+    _mnist_flag(handwritten_random)
+
     args = parser.parse_args(argv)
     try:
+        if args.command == "handwritten" and args.set == "corpus":
+            source, scenes = handwritten_source(args.mnist)
+            return 1 if build_corpus(args.out, args.jobs, source=source, scenes=scenes) else 0
         if args.command == "corpus":
             return 1 if build_corpus(args.out, args.jobs) else 0
         if args.val_every < 0:
             raise RuntimeError("--val-every cannot be negative.")
+        if args.command == "handwritten":
+            source, _ = handwritten_source(args.mnist, args.val_every)
+            build_random(args.out, args.count, args.seed, args.jobs, not args.no_overlays, args.resume,
+                         args.val_every, source=source)
+            return 0
         build_random(args.out, args.count, args.seed, args.jobs, not args.no_overlays, args.resume, args.val_every)
     except RuntimeError as exc:
         print(exc, file=sys.stderr)

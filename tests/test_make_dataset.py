@@ -323,3 +323,60 @@ def test_the_random_command_exit_code_tells_whether_the_set_is_complete(tmp_path
     assert make_dataset.main(["random", "--count", "2", "--out", str(out)]) == 1, "the folder is not empty"
     assert make_dataset.main(["random", "--count", "3", "--out", str(out), "--resume"]) == 0
     assert make_dataset.main(["random", "--count", "3", "--out", str(tmp_path / "other"), "--val-every", "-1"]) == 1
+
+
+def test_the_corpus_command_exit_code_tells_whether_the_folder_was_free(tmp_path, monkeypatch):
+    _no_tex(monkeypatch)
+    out = tmp_path / "corpus"
+    assert make_dataset.main(["corpus", "--out", str(out)]) == 0
+    assert make_dataset.main(["corpus", "--out", str(out)]) == 1, "the folder is not empty"
+
+
+def _no_latex(monkeypatch):
+    """Make printed matrices impossible, to show that another source needs no LaTeX."""
+    monkeypatch.setattr(make_dataset, "find_tex_bin", lambda: None)
+
+
+def _written_by_hand():
+    """A stand-in for handwriting: pages with a pen for a font, and a build that needs no LaTeX."""
+    def page(number: int) -> make_dataset.Scene:
+        return make_dataset.Scene(f"page_{number:06d}", "pages", "blue pen",
+                                  matrix=Matrix(Bracket.PAREN, [[int_cell(1), int_cell(2)]]))
+
+    def build(scene, seed):
+        photo = image()
+        photo[100:200, 100:300] = 200
+        return Example(photo, [Instance(CLASS_ID["matrix_paren"], (100, 100, 300, 200)),
+                               Instance(CLASS_ID["int_member"], (120, 120, 180, 180), (0, 0)),
+                               Instance(CLASS_ID["int_member"], (220, 120, 280, 180), (0, 1))])
+
+    return make_dataset.Source(build, page, "Pens: blue."), [page(number) for number in range(3)]
+
+
+def test_a_source_that_needs_no_latex_builds_both_kinds_of_set(tmp_path, monkeypatch):
+    _no_latex(monkeypatch)
+    source, pages = _written_by_hand()
+    corpus = tmp_path / "corpus"
+    report = lambda line: None
+    assert make_dataset.build_corpus(corpus, jobs=2, report=report, source=source, scenes=pages) == []
+    assert _files(corpus, "images") == sorted(f"page_{number:06d}.jpg" for number in range(3))
+    assert "Pens: blue." in (corpus / "summary.txt").read_text(encoding="utf-8")
+
+    out = tmp_path / "train"
+    assert build_random(out, count=4, jobs=2, report=report, source=source) == []
+    index = json.loads((out / "index.json").read_text(encoding="utf-8"))
+    assert [entry["name"] for entry in index] == [f"page_{number:06d}" for number in range(4)]
+    assert [entry["split"] for entry in index] == ["val", "train", "train", "train"], "every tenth number goes to val"
+    assert {entry["font"] for entry in index} == {"blue pen"}
+    assert "Pens: blue." in (out / "summary.txt").read_text(encoding="utf-8")
+    assert "Fonts:" not in (out / "summary.txt").read_text(encoding="utf-8")
+
+
+def test_the_handwritten_commands_say_when_mnist_is_missing(tmp_path, monkeypatch):
+    _no_latex(monkeypatch)
+    nowhere = tmp_path / "nowhere"
+    corpus = ["handwritten", "corpus", "--out", str(tmp_path / "corpus"), "--mnist", str(nowhere)]
+    training = ["handwritten", "random", "--count", "2", "--out", str(tmp_path / "train"), "--mnist", str(nowhere)]
+    assert make_dataset.main(corpus) == 1
+    assert make_dataset.main(training) == 1
+    assert not (tmp_path / "corpus").exists() and not (tmp_path / "train").exists()

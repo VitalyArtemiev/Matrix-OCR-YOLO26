@@ -6,6 +6,10 @@ data/generated/*
 data/generated/corpus_v0/*
 !data/generated/corpus_v0/sheets/
 runs/
+# Weights brought over from another machine, often with a copy of a training set.
+/weights/
+# Datasets the handwriting generator reads, MNIST and HASYv2, fetched on demand.
+/data/downloads/
 *.pt
 *.h5
 *.tflite

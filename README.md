@@ -25,14 +25,22 @@ The data is copied unchanged from the old project.
   swapped width coordinates.
 - All 27 annotated pages are full pages of 1240×1754 pixels. The app will frame a single
   matrix instead, so these pages are not in the framing the detector will see.
+- In generated scenes, the share of the frame a matrix fills is not exact when the
+  camera has perspective: up to about 3% more than asked for in a normal scene, and up
+  to a sixth off in a misaligned one with strong perspective, because the step that
+  fits the matrix to the frame (`fit_to_frame` in `tools/compose.py`) measures it a
+  little off-centre. Printed and handwritten scenes share that step, so both have it.
 
 ## Generator
 
-`tools/` makes training images: a matrix typeset with LaTeX, put on a page and
-photographed with a simulated camera. Every box comes from the typesetter, so the
-labels are exact.
+`tools/` makes training images: a matrix typeset with LaTeX or written by hand from
+MNIST digits, put on a page and photographed with a simulated camera. Every box comes
+from the typesetter or from the drawing, so the labels are exact.
 
 ### Setup
+
+Printed matrices need LaTeX (steps 2 to 4); handwritten ones need only MNIST,
+under *Handwritten matrices* below.
 
 1. Python 3.10 or newer: `python -m venv .venv`, then
    `.venv/Scripts/pip install -r requirements.txt`.
@@ -167,8 +175,11 @@ they can overlap the boxes of the neighbouring cells.
 | `tools/render_tex.py` | LaTeX from a spec, and the boxes read back from TeX and from the ink |
 | `tools/compose.py` | paper, text, the camera, and the mapping of every box into the photo |
 | `tools/corpus.py` | the fixed list of coverage scenes |
+| `tools/handwriting.py` | the pen: MNIST digits brought to a pen's thickness, and the marks and lines drawn as strokes |
+| `tools/handcompose.py` | handwritten pages: what they hold, the random sampler, the coverage list, pen colour, paper and the camera |
 | `tools/check_tex.py` | which fonts work on this machine |
-| `tools/make_dataset.py` | the command that writes a dataset, and the checks every scene must pass |
+| `tools/make_dataset.py` | the command that writes a dataset, for printed or handwritten scenes, and the checks every scene must pass |
+| `tools/evaluate_handwritten.py` | runs an exported detector on the handwritten crops in `data/handwritten` and counts what it gets right |
 | `tools/train.py` | trains the detector with Ultralytics' trainer, with the augmentations off that break the rules |
 | `tools/evaluate.py` | judges a trained detector on the validation part of a set: scores, the mistakes that matter in the app, the worst scenes |
 
@@ -178,6 +189,75 @@ exception: the ten contact sheets of the coverage corpus, in
 building anything. See `.gitignore`. The coverage corpus itself is in
 `data/generated/corpus_v0` and the first training set, 6,000 scenes, in
 `data/generated/train_v0` (2 GB with its overlays); both are built locally.
+
+### Handwritten matrices
+
+The printed sets taught the first detector nothing about a pen. On the 333
+handwritten crops in `data/handwritten` it found most lone matrices but called a
+sixth of them misaligned and gave most cells the wrong class. So matrices are
+also written by hand, in a second generator that needs no LaTeX.
+
+1. `python -m tools.handwriting fetch` downloads MNIST into
+   `data/downloads/mnist/` (12 MB, each file checked against its published
+   checksum; git ignores the folder).
+2. Build as for printed matrices, with `handwritten` before the kind of set:
+
+       python -m tools.make_dataset handwritten corpus --out data/generated/handwritten_corpus_v0
+       python -m tools.make_dataset handwritten random --count 6000 --out data/generated/handwritten_v0
+
+   `--mnist` names another folder. `random` takes the same flags as above.
+
+The coverage corpus is 46 fixed pages in nine groups, one contact sheet each:
+`brackets`, `numbers`, `shapes`, `separators`, `pens`, `paper`, `misaligned`,
+`negative` and `sizes`. The folders and the files are as for the printed corpus.
+A training set has the same layout and the same parts, 73% matrices, 12%
+misaligned and 15% of what must not be detected. The detector is trained on it
+together with the printed set; see *Training the detector*.
+
+**How a page is made.** The size, the brackets and the numbers of a matrix are
+drawn as for a printed one. Each digit is an MNIST digit of that value, chosen
+for a stroke about as thick as the pen, enlarged along its outline and brought to
+the pen's thickness. A dot, a comma, a minus sign, a delimiter, a fraction bar
+and a separator rule are strokes of a round-nibbed pen. No stroke is straight:
+each takes a slow wave across its course, the tips and turns of a delimiter are
+drawn one by one, and the two lines of a double bar are drawn one after the
+other, each with its own length and sway. The ink takes the colour of the pen,
+the page is paper with its printed lines, and the camera code of the printed
+sets takes the photo: light, shade, blur, noise, rotation, perspective, JPEG.
+
+**What varies.**
+
+- **Pens**: blue 40%, black 30%, pencil 20%, green 5%, red 5%, in shades that
+  differ a little from page to page. A stroke is 0.05 to 0.195 of the height of
+  a digit, mostly near the fine end.
+- **Paper**: squared with light-blue lines (40%) or grey ones (40%), ruled (10%),
+  plain (10%); white, cream, grey or yellow. On 70% of the squared pages the
+  columns and rows of the matrix sit in the squares, give or take a little; on
+  the other pages the numbers are written anywhere.
+- **Content**: integers, stacked fractions in both looks, and decimal numbers
+  with a dot or with a comma, in the proportions of the printed set. Nothing
+  else is written by hand, so a handwritten set has no `other_member`.
+- **Sizes and shapes, separators, framing and camera**: as above.
+- **What must not be detected**: a row of numbers with commas inside `( )`,
+  `[ ]` or `| |`, and bare numbers in a row or in a column. No text is printed
+  around a matrix.
+- **Validation part**: the pages of `val` are written with the test digits of
+  MNIST and the others with its training digits, so the two parts share no
+  handwriting.
+
+In `index.json` and in the records, `font` names the pen, as `blue pen`. A
+record also has a `handwriting` block: the thickness and the unsteadiness of the
+pen, the paper, and the side of a square of that paper in pixels.
+
+`tools/evaluate_handwritten.py` runs an exported detector on the handwritten
+crops, which have a transcription but no boxes, and counts whether a matrix is
+found, with the right brackets and the right number of members of the right
+kinds:
+
+    python -m tools.evaluate_handwritten run --model weights/YOLO26/best.tflite --out runs/handwritten-check
+
+It needs the LiteRT runtime, `pip install ai-edge-litert`, which the generator
+does not.
 
 ## Training the detector
 

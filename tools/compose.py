@@ -90,16 +90,22 @@ def _scale_box(box: Box, scale: float, dx: float = 0.0, dy: float = 0.0) -> Box:
 # Paper and text.
 # ---------------------------------------------------------------------------
 
-def paper_background(size: int, camera, rng: np.random.Generator) -> np.ndarray:
-    """A sheet of paper with slow illumination change and grain."""
-    image = np.empty((size, size, 3), np.float32)
-    image[:] = PAPERS[camera.paper]
+def sheet_paper(shape: tuple[int, int], colour, rng: np.random.Generator) -> np.ndarray:
+    """Bare paper, `shape` pixels: its colour, a slow change of the light over it, and grain."""
+    image = np.empty((shape[0], shape[1], 3), np.float32)
+    image[:] = colour
     # The illumination changes slowly, so it is drawn coarse and blown up.
     coarse = cv2.GaussianBlur(rng.standard_normal((8, 8)).astype(np.float32), (0, 0), 1.0)
     coarse /= max(float(np.abs(coarse).max()), 1e-6)
-    shade = cv2.resize(coarse, (size, size), interpolation=cv2.INTER_CUBIC)
+    shade = cv2.resize(coarse, (shape[1], shape[0]), interpolation=cv2.INTER_CUBIC)
     image *= (1.0 + 0.06 * shade)[..., None]
-    image += rng.normal(0.0, 0.012, (size, size, 1)).astype(np.float32)
+    image += rng.normal(0.0, 0.012, (shape[0], shape[1], 1)).astype(np.float32)
+    return image
+
+
+def paper_background(size: int, camera, rng: np.random.Generator) -> np.ndarray:
+    """A sheet of paper with slow illumination change and grain."""
+    image = sheet_paper((size, size), PAPERS[camera.paper], rng)
 
     def rule(x0: float, y0: float, x1: float, y1: float, color, strength: float) -> None:
         x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
@@ -367,6 +373,47 @@ def text_zones(world: int, occupied: Sequence[Box]) -> list[tuple[float, float, 
             if zone[2] - zone[0] >= 0.2 * size and zone[3] - zone[1] >= 0.06 * size]
 
 
+def fit_to_frame(box: Box, size_pair: Sequence[float], camera, warp: np.ndarray, world: int, size: int,
+                 magnification: float, centre: tuple[float, float]):
+    """Scale and place an object so that, once the camera's warp is applied, it spans the share of the frame asked for.
+
+    Returns the scale, in sheet pixels to one of the object; where its top-left
+    corner goes on the sheet; the centre it was placed at; and its box on the
+    sheet. A cut-off matrix is pushed over the side edge; any other is shrunk,
+    if tilt or offset demand so, to keep it clear of the edges of the frame.
+    """
+    scale = camera.fill * size / max(size_pair)
+    warped = box
+    for _ in range(3):
+        width, height = size_pair[0] * scale, size_pair[1] * scale
+        trial = (centre[0] - width / 2, centre[1] - height / 2, centre[0] + width / 2, centre[1] + height / 2)
+        warped = map_box(warp, _scale_box(box, scale, *origin_of(trial, box, scale)))
+        scale *= camera.fill * size / max(warped[2] - warped[0], warped[3] - warped[1], 1.0)
+    if camera.cut_off and camera.overhang is not None:
+        # Over the side edge that the sign of the offset names, with the asked
+        # share of the matrix outside the photo. Distances on the sheet are
+        # shorter than in the photo: see sheet_magnification.
+        width = warped[2] - warped[0]
+        reach = size / 2 - width / 2 + camera.overhang * width
+        centre = (world / 2 + math.copysign(reach, camera.offset[0]) / magnification, centre[1])
+    origin = origin_of((centre[0], centre[1], centre[0], centre[1]), box, scale)
+    placed = _scale_box(box, scale, *origin)
+    if not camera.cut_off:
+        # Keep it clear of the frame's edges by shrinking it, if tilt or offset demand so.
+        margin = EDGE_MARGIN * size
+        for _ in range(4):
+            warped = map_box(warp, placed)
+            free_x = min(warped[0], size - warped[2]) - margin
+            free_y = min(warped[1], size - warped[3]) - margin
+            if free_x >= 0 and free_y >= 0:
+                break
+            scale *= min(1.0 + 2 * free_x / max(warped[2] - warped[0], 1.0),
+                         1.0 + 2 * free_y / max(warped[3] - warped[1], 1.0))
+            origin = origin_of((centre[0], centre[1], centre[0], centre[1]), box, scale)
+            placed = _scale_box(box, scale, *origin)
+    return scale, origin, centre, placed
+
+
 def compose(scene: Scene, main: Plate | None, distractors: list[tuple[Plate, str]],
             rng: np.random.Generator) -> Example:
     """Build the final image of a scene and all of its boxes.
@@ -393,35 +440,7 @@ def compose(scene: Scene, main: Plate | None, distractors: list[tuple[Plate, str
     else:
         # Scale the plate so that, once the camera's warp is applied, the main
         # object spans the intended share of the frame's side.
-        scale = camera.fill * size / max(main.size)
-        warped = main.box
-        for _ in range(3):
-            width, height = main.size[0] * scale, main.size[1] * scale
-            trial = (centre[0] - width / 2, centre[1] - height / 2, centre[0] + width / 2, centre[1] + height / 2)
-            warped = map_box(warp, _scale_box(main.box, scale, *origin_of(trial, main.box, scale)))
-            scale *= camera.fill * size / max(warped[2] - warped[0], warped[3] - warped[1], 1.0)
-        if camera.cut_off and camera.overhang is not None:
-            # Over the side edge that the sign of the offset names, with the asked
-            # share of the matrix outside the photo. Distances on the sheet are
-            # shorter than in the photo: see sheet_magnification.
-            width = warped[2] - warped[0]
-            reach = size / 2 - width / 2 + camera.overhang * width
-            centre = (world / 2 + math.copysign(reach, camera.offset[0]) / magnification, centre[1])
-        origin = origin_of((centre[0], centre[1], centre[0], centre[1]), main.box, scale)
-        main_box = _scale_box(main.box, scale, *origin)
-        if not camera.cut_off:
-            # Keep it clear of the frame's edges by shrinking it, if tilt or offset demand so.
-            margin = EDGE_MARGIN * size
-            for _ in range(4):
-                warped = map_box(warp, main_box)
-                free_x = min(warped[0], size - warped[2]) - margin
-                free_y = min(warped[1], size - warped[3]) - margin
-                if free_x >= 0 and free_y >= 0:
-                    break
-                scale *= min(1.0 + 2 * free_x / max(warped[2] - warped[0], 1.0),
-                             1.0 + 2 * free_y / max(warped[3] - warped[1], 1.0))
-                origin = origin_of((centre[0], centre[1], centre[0], centre[1]), main.box, scale)
-                main_box = _scale_box(main.box, scale, *origin)
+        scale, origin, centre, main_box = fit_to_frame(main.box, main.size, camera, warp, world, size, magnification, centre)
         em_px = main.em_px * scale
 
     placed = [(plate, *_distractor_origin(plate, scale, main_box, where, em_px, frame, rng))
