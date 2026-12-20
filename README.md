@@ -181,6 +181,7 @@ they can overlap the boxes of the neighbouring cells.
 | `tools/make_dataset.py` | the command that writes a dataset, for printed or handwritten scenes, and the checks every scene must pass |
 | `tools/evaluate_handwritten.py` | runs an exported detector on the handwritten crops in `data/handwritten` and counts what it gets right |
 | `tools/train.py` | trains the detector with Ultralytics' trainer, with the augmentations off that break the rules |
+| `tools/merge_sets.py` | writes one description for several training sets, so that they are trained on together |
 | `tools/evaluate.py` | judges a trained detector on the validation part of a set: scores, the mistakes that matter in the app, the worst scenes |
 
 Generated datasets, training output and model files are not committed, with one
@@ -282,6 +283,16 @@ precision per class; the scenes with each mistake that matters in the app; how
 often the detector takes a well-framed matrix for a misaligned one and the
 reverse, by turn, by fill and by distance from the frame edge; and pictures of
 the worst scenes, the truth on the left and the predictions on the right.
+
+To train on both sets together, the printed and the handwritten one, write one
+description that names them all:
+
+    python -m tools.merge_sets --out ~/data/both_v0/dataset.yaml ~/data/train_v0 ~/data/handwritten_v0
+
+The sets stay where they are: the description lists the training and the
+validation folders of each. `tools/evaluate.py` judges one set at a time, so run
+it on each set's own `dataset.yaml` with the same weights, and give the second
+run another `--out`. `HANDOFF.md` goes through the whole procedure step by step.
 
 For the phone, the detector is exported to LiteRT. That needs a second
 environment, `requirements-export.txt`: its library wants a PyTorch older than
